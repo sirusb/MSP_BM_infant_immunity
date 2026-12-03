@@ -1,6 +1,6 @@
 # MSP breastmilk, infant microbiome and immunity analysis
 
-Analysis code accompanying the MSP mother-infant breastmilk and immunity manuscript, organized by omics type. The selection was checked against the eight main figures and five supplementary figures in the final manuscript figure folder.
+Analysis code accompanying the MSP mother-infant breastmilk and immunity manuscript, organized by omics type.
 
 | Directory | Analysis | Manuscript figures |
 | --- | --- | --- |
