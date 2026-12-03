@@ -1,0 +1,889 @@
+---
+title: "Mother-infant microbial sharing and temporal cross-correlation"
+author: "Mohamed Nadhir Djekidel"
+date: "2025-11-17"
+output: html_document
+---
+
+## Load libraries
+
+```{r}
+suppressPackageStartupMessages(require(ComplexHeatmap))
+suppressPackageStartupMessages(require(circlize))
+suppressPackageStartupMessages(require(RColorBrewer))
+suppressPackageStartupMessages(require(ggplot2))
+suppressPackageStartupMessages(require(microeco))
+suppressPackageStartupMessages(require(mia))
+suppressPackageStartupMessages(require(MicrobiotaProcess))
+suppressPackageStartupMessages(require(tidyverse))
+suppressPackageStartupMessages(require(glue))
+```
+
+
+```{r manuscript_setup, message=FALSE, warning=FALSE}
+library(tidyplots)
+source("../R/utils.R")
+# Optional locally stored checkpoint; data and workspaces are not in this repository.
+checkpoint <- Sys.getenv("BM_ANALYSIS_WORKSPACE", unset = "")
+if (nzchar(checkpoint)) load(checkpoint, envir = .GlobalEnv)
+required_objects <- c("MB_InfantMother_Preterm_diff", "MB_InfantMother_Preterm_diff_v2", "MB_InfantMother_GDM_diff", "MB_InfantMother_GDM_diff_v2")
+missing_objects <- required_objects[!vapply(required_objects, exists, logical(1), inherits = TRUE)]
+if (length(missing_objects)) {
+  stop("Run the prerequisite analyses in this R session, or set BM_ANALYSIS_WORKSPACE. Missing: ",
+       paste(missing_objects, collapse = ", "))
+}
+```
+
+
+
+
+## Generate log2(FC) heatmaps
+
+```{r}
+BM_log2FC_heatmaps = MB_InfantMother_Preterm_diff$BreastMilk |>
+  imap(.f = function(res,stage){
+    
+    fc_df = res$Species$diff_combined |>
+      dplyr::select(Species,log2FC) |>
+      dplyr::rename_with(~ stage, .cols = log2FC)
+    return(fc_df)
+  }) |>
+  reduce( full_join, by="Species") |>
+  dplyr::mutate(across(where(is.numeric), ~ replace_na(.x,0))) |>
+  datawizard::column_as_rownames("Species") %>%
+  data.matrix()
+```
+
+
+```{r}
+Stool_log2FC_heatmaps = MB_InfantMother_Preterm_diff$Stool |>
+  imap(.f = function(res,stage){
+    
+    fc_df = res$Species$diff_combined |>
+      dplyr::select(Species,log2FC) |>
+      dplyr::rename_with(~ stage, .cols = log2FC)
+    return(fc_df)
+  }) |>
+  reduce( full_join, by="Species") |>
+  dplyr::mutate(across(where(is.numeric), ~ replace_na(.x,0))) |>
+  datawizard::column_as_rownames("Species") |>
+  data.matrix()
+```
+
+
+## Get Stool overall DA species 
+
+```{r}
+stool_overall_DA = MB_InfantMother_Preterm_diff_v2$Stool$Species$diff_combined |>
+  dplyr::filter(pvalue < 0.2 & log2FC >= log2(1.5))
+
+stool_stage_DA = MB_InfantMother_Preterm_diff$Stool |>
+  imap(.f = function(res,stage){
+    
+    da_sp = res$Species$diff_combined |>
+      dplyr::filter(pvalue < 0.2 & log2FC >= log2(1.5)) |>
+      pull(Species)
+    return(da_sp)
+  }) |>
+  unlist() |>
+  unique() 
+  
+
+
+stool_overall_DA_common = reduce(list(c(stool_overall_DA$Species,stool_stage_DA), 
+                                      rownames(Stool_log2FC_heatmaps),
+                                      rownames(BM_log2FC_heatmaps)
+                                      ),intersect)
+
+cli::cli_text("{.val {length(stool_overall_DA_common)}} common species")
+```
+
+```{r}
+BM_log2_ht_common =  BM_log2FC_heatmaps[stool_overall_DA_common, c("Colostrum","Transitional","Mature","Mature")]
+stool_log2_ht_common =  Stool_log2FC_heatmaps[stool_overall_DA_common, ]
+```
+
+
+```{r fig.height=9, fig.width=6}
+color_mapping = colorRamp2(c(-3, 0, 3), c("#3FA9F5", "white", "#FF931E"))
+
+mx =apply(BM_log2_ht_common[,1:3],1,which.max)
+
+Heatmap(BM_log2_ht_common[,1:3],
+        cluster_columns = F,
+        cluster_rows = T,
+        border = T,
+        split = mx,
+        cluster_row_slices = F,
+        name = "BM (log2(FC)",
+        col = color_mapping) + 
+  
+Heatmap(stool_log2_ht_common,
+        cluster_columns = F,
+        border = T,
+        name = "Stool (log2(FC)",
+        col = color_mapping)
+```
+
+
+```{r fig.height=10, fig.width=10}
+## Calculate Cross-Correlation function (ccf) for each species
+
+ccf_res = list()
+
+for(sp in stool_overall_DA_common){
+  
+  ts1 <- BM_log2_ht_common[sp,]
+  ts2 <- stool_log2_ht_common[sp,]
+  ccf_out <- ccf(ts1, ts2, lag.max = 2, plot = FALSE)
+
+  ccf_res[[sp]] =  data.frame(
+    lag = ccf_out$lag,
+    ccf = ccf_out$acf,
+    Species =sp
+  )
+}
+
+
+ccf_res_vs_others = list()
+
+for(sp in stool_overall_DA_common){
+  
+  ts1 <- BM_log2_ht_common[sp,]
+  others = setdiff(stool_overall_DA_common,sp)
+  
+  ccf_res_vs_others[[sp]] = list()
+  
+  for(sp2 in others){
+      ts2 <- stool_log2_ht_common[sp2,]
+      ccf_out <- ccf(ts1, ts2, lag.max = 2, plot = FALSE)
+    
+       ccf_res_vs_others[[sp]][[sp2]] =  data.frame(
+                                        lag = ccf_out$lag,
+                                        ccf = ccf_out$acf,
+                                        Species = sp,
+                                        Species2 =sp2
+                                      )  
+  }
+  
+  ccf_res_vs_others[[sp]]  = ccf_res_vs_others[[sp]]  %>%
+    bind_rows()
+}
+
+ccf_res_df = ccf_res %>%
+  dplyr::bind_rows() #%>%
+  #dplyr::filter(lag  >=0)
+
+
+ccf_res_random = ccf_res_vs_others |>
+  dplyr::bind_rows() |>
+  #dplyr::filter(lag  >=0) |>
+  dplyr::group_by(lag,Species) |>
+  dplyr::summarise(ccf = quantile(ccf,0.5, na.rm=TRUE)) |>
+  rename( ccf_random =  ccf)
+
+
+plotthis::BarPlot(ccf_res_df, x="lag",y="ccf",group_by ="lag",facet_by =  "Species") + theme(strip.text =   element_text(size = 6,face = "bold"))
+
+```
+
+```{r}
+ccf_res_df2 = left_join(ccf_res_df,ccf_res_random)
+
+ccf_res_df_sig =ccf_res_df2 |> 
+  subset(ccf > 0)
+
+ccf_res_df_sig =ccf_res_df2 
+
+ccf_res_df_touse = subset(ccf_res_df, Species %in% ccf_res_df_sig$Species)
+
+
+plotthis::BarPlot(ccf_res_df_touse, 
+                  x="lag",
+                  y="ccf",
+                  group_by ="lag",
+                  facet_by =  "Species") + 
+  theme(strip.text =   element_text(size = 6,face = "bold"))
+```
+
+```{r}
+ccf_mat = ccf_res_df_touse %>%
+  pivot_wider(
+    names_from = lag,      
+    values_from = ccf      
+  ) %>%
+  column_to_rownames("Species") %>%  
+  as.matrix()
+
+```
+
+
+```{r fig.height=9, fig.width=8}
+color_mapping = colorRamp2(c(-1, 0, 1), c("#3FA9F5", "white", "#FF931E"))
+
+mx =apply(BM_log2_ht_common[rownames(ccf_mat),1:3],1,which.max)
+
+
+combined = purrr::reduce(list(ccf_mat, 
+                              BM_log2_ht_common[rownames(ccf_mat),1:3],
+                              stool_log2_ht_common[rownames(ccf_mat),]),
+                         cbind
+                         )
+
+ht = hclust(dist(combined))
+
+o = ht$order
+o2 = apply(ccf_mat,1,which.max)
+
+Heatmap(ccf_mat,
+        cluster_columns = F,
+        cluster_rows = T,
+        cluster_row_slices = F,
+        split = o2,
+        border = T,
+        name = "CCF")  +
+
+Heatmap(BM_log2_ht_common[rownames(ccf_mat),1:3],
+        cluster_columns = F,
+        cluster_rows = T,
+        border = T,
+        #split = mx,
+        cluster_row_slices = F,
+        name = "BM (log2(FC)",
+        col = color_mapping) + 
+  
+Heatmap(stool_log2_ht_common[rownames(ccf_mat),],
+        cluster_columns = F,
+        border = T,
+        name = "Stool (log2(FC)",
+        col = color_mapping) 
+  
+```
+## Classify species based on their seeding time
+
+```{r fig.height=7, fig.width=10}
+Colustrum_seeding = c("s__un_g__Brevundimonas",
+                      "s__un_o__Lactobacillales",
+                      "s__Streptococcus vestibularis",
+                      "s__Streptococcus gallolyticus",
+                      "s__Anaerococcus prevotii",
+                      #"s__Blautia_A_141781 wexlerae",
+                      "s__Faecousia sp000434635",
+                      "s__Romboutsia_B ilealis",
+                      "s__Ruminococcus_E bromii_B",
+                      #"s__Prevotella pectinovora",
+                      "s__Prevotella stercorea",
+                      "s__Limosilactobacillus gastricus",
+                      "s__un_g__Pauljensenia",
+                      "s__Agathobacter rectalis",
+                      "s__Faecalibacterium prausnitzii",
+                      "s__Lancefieldella sp000565075",
+                      "s__Prevotella sp003447235",
+                      "s__Acetatifactor acetigignens",
+                      "s__un_g__Granulicatella"
+                      )
+
+Transitional_seeding = c("s__un_g__Sarcina_200052",
+                         "s__Clostridium_R_135822 fessum",
+                         "s__un_o__Bacteroidales",
+                         "s__Succinivibrio sp000431835",
+                         "s__Ruminococcus_B gnavus",
+                         "s__un_c__Clostridia_258483"
+                         )
+
+Mature_seeding = c("s__un_g__Bifidobacterium_388775"
+                   )
+
+
+lst = list(Colustrum_seeding = Colustrum_seeding, 
+           Transitional_seeding = Transitional_seeding, 
+           Mature_seeding = Mature_seeding) 
+
+
+
+cls = c()
+
+for(grp in names(lst)){
+  cls = c(cls, rep(grp,length(lst[[grp]])))
+}
+  
+sps = unlist(lst)
+
+color_mapping = colorRamp2(c(-1, 0, 1), c("#3FA9F5", "white", "#FF931E"))
+color_mapping2 = colorRamp2(c(-1, 0, 1), c("#313695", "white", "red3"))
+
+ht  = Heatmap(ccf_mat[sps,3:5],
+              #col = color_mapping2,
+        cluster_columns = F,
+        cluster_rows = T,
+        cluster_row_slices = F,
+        row_title_rot = 0,
+        split = cls,
+        border = T,
+        column_title = "CCF",
+        heatmap_legend_param = list(direction = "horizontal"),
+        name = "CCF"
+        )  +
+
+Heatmap(BM_log2_ht_common[sps,1:3],
+        cluster_columns = F,
+        cluster_rows = T,
+        border = T,clustering_method_rows = "ward.D2",
+        #split = mx,
+        cluster_row_slices = F,
+        name = "BM (log2(FC)",
+        column_title = expression("BM (log"[2]*"(FC))"),
+        heatmap_legend_param = list(direction = "horizontal"),
+        col = color_mapping) + 
+  
+Heatmap(stool_log2_ht_common[sps,],
+        cluster_columns = F,
+        border = T,
+        heatmap_legend_param = list(direction = "horizontal"),
+        name = "Stool (log2(FC)",
+        column_title = expression("Stool (log"[2]*"(FC))"),
+        col = color_mapping) 
+
+
+fs::dir_create("../data/BM_16S_v3/Sharing/Preterm_vs_Term")
+pdf("../data/BM_16S_v3/Sharing/Preterm_vs_Term/Preterm_vs_Term_Seeding_CCF_analysis.pdf",width = 10,height = 7)
+draw(ht,heatmap_legend_side = "bottom", annotation_legend_side = "bottom")
+dev.off()
+
+png("../data/BM_16S_v3/Sharing/Preterm_vs_Term/Preterm_vs_Term_Seeding_CCF_analysis.png",width = 10,height = 7,units = "in",res = 300)
+draw(ht,heatmap_legend_side = "bottom", annotation_legend_side = "bottom")
+dev.off()
+
+draw(ht,heatmap_legend_side = "bottom", annotation_legend_side = "bottom")
+```
+
+## Plot Boxplots showing the dynamic expression
+
+```{r}
+BM_CCF_species = MB_InfantMother_Preterm_diff$BreastMilk |>
+  imap(.f = function(res,stage){
+  
+    abund  = res$Species$mobj$taxa_abund$Species
+    rownames(abund) = gsub(".*\\|s__","s__", rownames(abund))
+    
+    sps = unlist(lst) |>
+      unique() |>
+      intersect(rownames(abund))
+    
+    mt = res$Species$mobj$sample_table |>
+      rownames_to_column("SampleID")
+    
+    sp_abund = abund[sps,] %>%
+      rownames_to_column("Species") |>
+      pivot_longer(!Species,names_to = "SampleID",values_to = "abundance") |>
+      dplyr::left_join(mt[,c("SampleID", "Group","Stage")])
+    
+    return(sp_abund)
+  }) |>
+  bind_rows()
+
+BM_CCF_species$Tissue = "Breastmilk"
+
+
+Stool_CCF_species = MB_InfantMother_Preterm_diff$Stool |>
+  imap(.f = function(res,stage){
+    
+    abund  = res$Species$mobj$taxa_abund$Species
+    rownames(abund) = gsub(".*\\|s__","s__", rownames(abund))
+    
+    sps = unlist(lst) |>
+      unique() |>
+      intersect(rownames(abund))
+    
+    mt = res$Species$mobj$sample_table |>
+      rownames_to_column("SampleID")
+    
+    sp_abund = abund[sps,] %>%
+      rownames_to_column("Species") |>
+      pivot_longer(!Species,names_to = "SampleID",values_to = "abundance") |>
+      dplyr::left_join(mt[,c("SampleID", "Group","Stage")])
+    
+    return(sp_abund)
+  }) |>
+  bind_rows()
+
+Stool_CCF_species$Tissue = "Stool"
+
+
+PTB_CCF_all = rbind(BM_CCF_species,Stool_CCF_species)
+PTB_CCF_all$abundance = 100 * PTB_CCF_all$abundance
+
+trans <- scales::sqrt_trans()
+
+PTB_CCF_all = PTB_CCF_all |>
+  dplyr::group_by(Species, Group, Stage, Tissue) |>
+  mutate(thr = quantile(abundance, 0.98)) |>
+  dplyr::ungroup()
+
+PTB_CCF_all$abundance2 = pmin(PTB_CCF_all$abundance, PTB_CCF_all$thr)
+
+
+PTB_CCF_all$abundance2 = trans$transform(PTB_CCF_all$abundance2)
+
+
+PTB_CCF_all_lst = split(PTB_CCF_all, PTB_CCF_all$Tissue)
+
+p1 = PTB_CCF_all_lst$Breastmilk |> 
+  tidyplot(x=Stage, y=abundance2, color=Group) |> 
+  add_boxplot() |> 
+  adjust_x_axis(rotate_labels = 45) |> 
+  split_plot(by="Species")
+
+
+p2 = PTB_CCF_all_lst$Stool |> 
+  tidyplot(x=Stage, y=abundance2, color=Group) |> 
+  add_boxplot() |> 
+  adjust_x_axis(rotate_labels = 45) |> 
+  split_plot(by="Species")
+
+
+```
+
+```{r fig.height=10, fig.width=10}
+p1 |> save_plot(filename = "../data/BM_16S_v3/Sharing/Preterm_vs_Term/Preterm_vs_Term_Seeding_CCF_analysis_BM_boxplot.pdf",width = 10,height = 10,units = "in")
+
+p1
+```
+
+
+```{r fig.height=10, fig.width=10}
+p2 |> save_plot(filename = "../data/BM_16S_v3/Sharing/Preterm_vs_Term/Preterm_vs_Term_Seeding_CCF_analysis_Stool_boxplot.pdf",width = 10,height = 10,units = "in")
+
+p2
+```
+
+
+
+###############################################################################
+## GDM vs GDM Controls
+###############################################################################
+
+
+## Generate log2(FC) heatmaps
+
+```{r}
+BM_GDM_log2FC_heatmaps = MB_InfantMother_GDM_diff_v2$BreastMilk |>
+  imap(.f = function(res,stage){
+    
+    fc_df = res$Species$diff_combined |>
+      dplyr::select(Species,log2FC) |>
+      dplyr::rename_with(~ stage, .cols = log2FC)
+    return(fc_df)
+  }) |>
+  reduce( full_join, by="Species") |>
+  dplyr::mutate(across(where(is.numeric), ~ replace_na(.x,0))) |>
+  datawizard::column_as_rownames("Species") %>%
+  data.matrix()
+```
+
+
+```{r}
+Stool_GDM_log2FC_heatmaps = MB_InfantMother_GDM_diff_v2$Stool |>
+  imap(.f = function(res,stage){
+    
+    fc_df = res$Species$diff_combined |>
+      dplyr::select(Species,log2FC) |>
+      dplyr::rename_with(~ stage, .cols = log2FC)
+    return(fc_df)
+  }) |>
+  reduce( full_join, by="Species") |>
+  dplyr::mutate(across(where(is.numeric), ~ replace_na(.x,0))) |>
+  datawizard::column_as_rownames("Species") |>
+  data.matrix()
+```
+
+## Get Stool overall DA species 
+
+```{r}
+stool_stage_DA = MB_InfantMother_GDM_diff_v2$Stool |>
+  imap(.f = function(res,stage){
+    
+    da_sp = res$Species$diff_combined |>
+      dplyr::filter(pvalue < 0.1 & log2FC >= log2(1.5)) |>
+      pull(Species)
+    return(da_sp)
+  }) |>
+  unlist() |>
+  unique() 
+  
+
+
+stool_GDM_overall_DA_common = reduce(list(c(stool_stage_DA), 
+                                      rownames(Stool_GDM_log2FC_heatmaps),
+                                      rownames(BM_GDM_log2FC_heatmaps)
+                                      ),intersect)
+
+cli::cli_text("{.val {length(stool_GDM_overall_DA_common)}} common species")
+```
+
+```{r}
+BM_GDM_log2_ht_common =  BM_GDM_log2FC_heatmaps[stool_GDM_overall_DA_common, c("Colostrum","Transitional","Mature","Mature")]
+stool_GDM_log2_ht_common =  Stool_GDM_log2FC_heatmaps[stool_GDM_overall_DA_common, ]
+```
+
+
+```{r fig.height=9, fig.width=6}
+color_mapping = colorRamp2(c(-3, 0, 3), c("#3FA9F5", "white", "#FF931E"))
+
+mx =apply(BM_GDM_log2_ht_common[,1:3],1,which.max)
+
+Heatmap(BM_GDM_log2_ht_common[,1:3],
+        cluster_columns = F,
+        cluster_rows = T,
+        border = T,
+        split = mx,
+        cluster_row_slices = F,
+        name = "BM (log2(FC)",
+        col = color_mapping) + 
+  
+Heatmap(stool_GDM_log2_ht_common,
+        cluster_columns = F,
+        border = T,
+        name = "Stool (log2(FC)",
+        col = color_mapping)
+```
+
+## Calculate Cross-Correlation function (ccf) analysis
+
+```{r fig.height=10, fig.width=10}
+## Calculate Cross-Correlation function (ccf) for each species
+
+GDM_ccf_res = list()
+
+for(sp in stool_GDM_overall_DA_common){
+  
+  ts1 <- BM_GDM_log2_ht_common[sp,]
+  ts2 <- stool_GDM_log2_ht_common[sp,]
+  ccf_out <- ccf(ts1, ts2, lag.max = 2, plot = FALSE)
+
+  GDM_ccf_res[[sp]] =  data.frame(
+    lag = ccf_out$lag,
+    ccf = ccf_out$acf,
+    Species =sp
+  )
+}
+
+
+GDM_ccf_res_vs_others = list()
+
+for(sp in stool_GDM_overall_DA_common){
+  
+  ts1 <- BM_GDM_log2_ht_common[sp,]
+  others = setdiff(stool_GDM_overall_DA_common,sp)
+  
+  GDM_ccf_res_vs_others[[sp]] = list()
+  
+  for(sp2 in others){
+      ts2 <- stool_GDM_log2_ht_common[sp2,]
+      ccf_out <- ccf(ts1, ts2, lag.max = 2, plot = FALSE)
+    
+       GDM_ccf_res_vs_others[[sp]][[sp2]] =  data.frame(
+                                        lag = ccf_out$lag,
+                                        ccf = ccf_out$acf,
+                                        Species = sp,
+                                        Species2 =sp2
+                                      )  
+  }
+  
+  GDM_ccf_res_vs_others[[sp]]  = GDM_ccf_res_vs_others[[sp]]  %>%
+    bind_rows()
+}
+
+GDM_ccf_res_df = GDM_ccf_res %>%
+  dplyr::bind_rows() #%>%
+  #dplyr::filter(lag  >=0)
+
+
+GDM_ccf_res_random = GDM_ccf_res_vs_others |>
+  dplyr::bind_rows() |>
+  #dplyr::filter(lag  >=0) |>
+  dplyr::group_by(lag,Species) |>
+  dplyr::summarise(ccf = quantile(ccf,0.5, na.rm=TRUE)) |>
+  rename( ccf_random =  ccf)
+
+
+plotthis::BarPlot(GDM_ccf_res_df, x="lag",y="ccf",group_by ="lag",facet_by =  "Species") + theme(strip.text =   element_text(size = 6,face = "bold"))
+
+```
+```{r}
+GDM_ccf_res_df2 = left_join(GDM_ccf_res_df,GDM_ccf_res_random)
+
+GDM_ccf_res_df_sig =GDM_ccf_res_df2 |> 
+  subset(ccf > 0)
+
+GDM_ccf_res_df_sig =GDM_ccf_res_df2 
+
+GDM_ccf_res_df_touse = subset(GDM_ccf_res_df, Species %in% GDM_ccf_res_df_sig$Species)
+
+
+plotthis::BarPlot(GDM_ccf_res_df_touse, 
+                  x="lag",
+                  y="ccf",
+                  group_by ="lag",
+                  facet_by =  "Species") + 
+  theme(strip.text =   element_text(size = 6,face = "bold"))
+```
+
+```{r}
+ccf_mat = GDM_ccf_res_df_touse %>%
+  pivot_wider(
+    names_from = lag,      
+    values_from = ccf      
+  ) %>%
+  column_to_rownames("Species") %>%  
+  as.matrix()
+
+```
+
+
+```{r fig.height=9, fig.width=8}
+color_mapping = colorRamp2(c(-1, 0, 1), c("#3FA9F5", "white", "#FF931E"))
+
+mx =apply(BM_GDM_log2_ht_common[rownames(ccf_mat),1:3],1,which.max)
+
+
+combined = purrr::reduce(list(ccf_mat, 
+                              BM_GDM_log2_ht_common[rownames(ccf_mat),1:3],
+                              stool_GDM_log2_ht_common[rownames(ccf_mat),]),
+                         cbind
+                         )
+
+ht = hclust(dist(combined))
+
+o = ht$order
+o2 = apply(ccf_mat,1,which.max)
+
+ht_tmp = Heatmap(ccf_mat[,3:5],
+        cluster_columns = F,
+        cluster_rows = T,
+        cluster_row_slices = F,
+        split = o2,
+        border = T,
+        name = "CCF")  +
+
+Heatmap(BM_GDM_log2_ht_common[rownames(ccf_mat),1:3],
+        cluster_columns = F,
+        cluster_rows = T,
+        border = T,
+        #split = mx,
+        cluster_row_slices = F,
+        name = "BM (log2(FC)",
+        col = color_mapping) + 
+  
+Heatmap(stool_GDM_log2_ht_common[rownames(ccf_mat),],
+        cluster_columns = F,
+        border = T,
+        name = "Stool (log2(FC)",
+        col = color_mapping) 
+
+fs::dir_create("../data/BM_16S_v3/Sharing/GDM_vs_Control")
+pdf("../data/BM_16S_v3/Sharing/GDM_vs_Control/GDM_vs_Control_Seeding_CCF_analysis_raw.pdf",width = 12,height = 12)
+draw(ht_tmp,heatmap_legend_side = "bottom", annotation_legend_side = "bottom")
+dev.off()
+
+png("../data/BM_16S_v3/Sharing/GDM_vs_Control/GDM_vs_Control_Seeding_CCF_analysis_raw.png",width = 12,height = 12,units = "in",res = 300)
+draw(ht_tmp,heatmap_legend_side = "bottom", annotation_legend_side = "bottom")
+dev.off()
+
+draw(ht_tmp,heatmap_legend_side = "bottom", annotation_legend_side = "bottom")
+  
+```
+
+
+## Classify species based on their seeding time
+
+```{r fig.height=7, fig.width=10}
+Colustrum_seeding = c(
+  "s__Collinsella aerofaciens_F",
+  "s__un_f__Lachnospiraceae",
+  "s__Bacteroides_H_857956 uniformis",
+  "s__Bifidobacterium longum",
+  "s__Ruminococcus_B gnavus",
+  "s__Lactobacillus paragasseri",
+  "s__Bacteroides_H_857956 fragilis",
+  "s__Agathobacter rectalis",
+  "s__Prevotella sp003447235",
+  "s__Alistipes_A_871400 putredinis",
+  "s__Ruminococcus_E bromii_B",
+  "s__un_g__Faecalibacterium"
+  
+                      )
+
+Transitional_seeding = c(
+  "s__Staphylococcus epidermidis",
+  "s__un_g__Dorea_A",
+  "s__un_o__Lactobacillales"
+  
+                         )
+
+Mature_seeding = c(
+                   )
+
+
+lst = list(Colustrum_seeding = Colustrum_seeding, 
+           Transitional_seeding = Transitional_seeding, 
+           Mature_seeding = Mature_seeding) 
+
+
+
+cls = c()
+
+for(grp in names(lst)){
+  cls = c(cls, rep(grp,length(lst[[grp]])))
+}
+  
+sps = unlist(lst)
+
+color_mapping = colorRamp2(c(-1, 0, 1), c("#3FA9F5", "white", "#FF931E"))
+color_mapping2 = colorRamp2(c(-1, 0, 1), c("#313695", "white", "red3"))
+
+ht  = Heatmap(ccf_mat[sps,3:5],
+              #col = color_mapping2,
+        cluster_columns = F,
+        cluster_rows = T,
+        cluster_row_slices = F,
+        row_title_rot = 0,
+        split = cls,
+        border = T,
+        column_title = "CCF",
+        heatmap_legend_param = list(direction = "horizontal"),
+        name = "CCF"
+        )  +
+
+Heatmap(BM_GDM_log2_ht_common[sps,1:3],
+        cluster_columns = F,
+        cluster_rows = T,
+        border = T,clustering_method_rows = "ward.D2",
+        #split = mx,
+        cluster_row_slices = F,
+        name = "BM (log2(FC)",
+        column_title = expression("BM (log"[2]*"(FC))"),
+        heatmap_legend_param = list(direction = "horizontal"),
+        col = color_mapping) + 
+  
+Heatmap(stool_GDM_log2_ht_common[sps,],
+        cluster_columns = F,
+        border = T,
+        heatmap_legend_param = list(direction = "horizontal"),
+        name = "Stool (log2(FC)",
+        column_title = expression("Stool (log"[2]*"(FC))"),
+        col = color_mapping) 
+
+
+fs::dir_create("../data/BM_16S_v3/Sharing/Preterm_vs_Term")
+pdf("../data/BM_16S_v3/Sharing/GDM_vs_Control/GDM_vs_Control_Seeding_CCF_analysis.pdf",width = 10,height = 7)
+draw(ht,heatmap_legend_side = "bottom", annotation_legend_side = "bottom")
+dev.off()
+
+png("../data/BM_16S_v3/Sharing/GDM_vs_Control/GDM_vs_Control_Seeding_CCF_analysis.png",width = 10,height = 7,units = "in",res = 300)
+draw(ht,heatmap_legend_side = "bottom", annotation_legend_side = "bottom")
+dev.off()
+
+draw(ht,heatmap_legend_side = "bottom", annotation_legend_side = "bottom")
+```
+
+
+## Plot Boxplots showing the dynamic expression
+
+```{r}
+BM_GDM_CCF_species = MB_InfantMother_GDM_diff_v2$BreastMilk |>
+  imap(.f = function(res,stage){
+  
+    abund  = res$Species$mobj$taxa_abund$Species
+    rownames(abund) = gsub(".*\\|s__","s__", rownames(abund))
+    
+    sps = unlist(lst) |>
+      unique() |>
+      intersect(rownames(abund))
+    
+    mt = res$Species$mobj$sample_table |>
+      rownames_to_column("SampleID")
+    
+    sp_abund = abund[sps,] %>%
+      rownames_to_column("Species") |>
+      pivot_longer(!Species,names_to = "SampleID",values_to = "abundance") |>
+      dplyr::left_join(mt[,c("SampleID", "Group","Stage")])
+    
+    return(sp_abund)
+  }) |>
+  bind_rows()
+
+BM_GDM_CCF_species$Tissue = "Breastmilk"
+
+
+Stool_GDM_CCF_species = MB_InfantMother_GDM_diff_v2$Stool |>
+  imap(.f = function(res,stage){
+    
+    abund  = res$Species$mobj$taxa_abund$Species
+    rownames(abund) = gsub(".*\\|s__","s__", rownames(abund))
+    
+    sps = unlist(lst) |>
+      unique() |>
+      intersect(rownames(abund))
+    
+    mt = res$Species$mobj$sample_table |>
+      rownames_to_column("SampleID")
+    
+    sp_abund = abund[sps,] %>%
+      rownames_to_column("Species") |>
+      pivot_longer(!Species,names_to = "SampleID",values_to = "abundance") |>
+      dplyr::left_join(mt[,c("SampleID", "Group","Stage")])
+    
+    return(sp_abund)
+  }) |>
+  bind_rows()
+
+Stool_GDM_CCF_species$Tissue = "Stool"
+
+
+GDM_CCF_all = rbind(BM_GDM_CCF_species,Stool_GDM_CCF_species)
+GDM_CCF_all$abundance = 100 * GDM_CCF_all$abundance
+
+trans <- scales::sqrt_trans()
+
+GDM_CCF_all = GDM_CCF_all |>
+  dplyr::group_by(Species, Group, Stage, Tissue) |>
+  mutate(thr = quantile(abundance, 0.99)) |>
+  dplyr::ungroup()
+
+GDM_CCF_all$abundance2 = pmin(GDM_CCF_all$abundance, GDM_CCF_all$thr)
+
+
+GDM_CCF_all$abundance2 = trans$transform(GDM_CCF_all$abundance2)
+
+
+GDM_CCF_all_lst = split(GDM_CCF_all, GDM_CCF_all$Tissue)
+
+p1 = GDM_CCF_all_lst$Breastmilk |> 
+  tidyplot(x=Stage, y=abundance2, color=Group) |> 
+  add_boxplot() |> 
+  adjust_x_axis(rotate_labels = 45) |> 
+  split_plot(by="Species")
+
+
+p2 = GDM_CCF_all_lst$Stool |> 
+  tidyplot(x=Stage, y=abundance2, color=Group) |> 
+  add_boxplot() |> 
+  adjust_x_axis(rotate_labels = 45) |> 
+  split_plot(by="Species")
+
+
+```
+
+```{r fig.height=10, fig.width=10}
+p1 |> save_plot(filename = "../data/BM_16S_v3/Sharing/GDM_vs_Control/GDM_vs_Control_Seeding_CCF_analysis_BM_boxplot.pdf",width = 10,height = 10,units = "in")
+
+p1
+```
+
+
+```{r fig.height=10, fig.width=10}
+p2 |> save_plot(filename = "../data/BM_16S_v3/Sharing/GDM_vs_Control/GDM_vs_Control_Seeding_CCF_analysis_Stool_boxplot.pdf",width = 10,height = 10,units = "in")
+
+p2
+```

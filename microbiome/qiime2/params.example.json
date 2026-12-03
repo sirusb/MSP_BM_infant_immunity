@@ -1,0 +1,21 @@
+{
+  "manifest": "/path/to/BM_combined_SE_manifest.tsv",
+  "metadata": "/path/to/metadata.tsv",
+  "percentile": 10,
+  "p_front_f": "AGAGTTTGATCMTGGCTCAG",
+  "p_front_r": "GWATTACCGCGGCKGCTG",
+  "p_error_rate": 0.1,
+  "p_overlap": 3,
+  "p_minimum_length": 100,
+  "classifier": "/path/to/2024.09.backbone.full-length.nb.qza",
+  "p_trim_left_f": 0,
+  "p_trim_left_r": 0,
+  "p_trunc_len_f": 205,
+  "p_trunc_len_r": 210,
+  "depth": 5000,
+  "temp_dir": "/path/to/qiime2/tmp",
+  "prefix": "BM",
+  "finalize": true,
+  "denoise": false,
+  "trim": true
+}

@@ -1,0 +1,906 @@
+---
+title: "Microbiome-transcriptome integration with mixOmics"
+author: "Mohamed Nadhir Djekidel"
+output: html_document
+---
+
+Run after the bulk RNA-seq and microbiome analyses. See the figure map and input guide.
+This extraction retains the term, preterm, and combined-cohort analyses used for Figure 7.
+
+
+```{r manuscript_setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(glue)
+library(ComplexHeatmap)
+library(circlize)
+library(RColorBrewer)
+library(SCP)
+source("../R/utils.R")
+# Optional locally stored checkpoint; data and workspaces are not in this repository.
+checkpoint <- Sys.getenv("BM_ANALYSIS_WORKSPACE", unset = "")
+if (nzchar(checkpoint)) load(checkpoint, envir = .GlobalEnv)
+required_objects <- c("BM_RNA_meta2", "BM_v", "DEG_term_res", "DEG_res_byTP", "term_selected_genes", "term_vs_term_selected_genes")
+missing_objects <- required_objects[!vapply(required_objects, exists, logical(1), inherits = TRUE)]
+if (length(missing_objects)) {
+  stop("Run the prerequisite analyses in this R session, or set BM_ANALYSIS_WORKSPACE. Missing: ",
+       paste(missing_objects, collapse = ", "))
+}
+```
+
+## Integrative analysis
+
+```{r}
+suppressPackageStartupMessages(require(microeco))
+MB_InfantMother_mobj = readr::read_rds("../data/BM_reAnalysis2/Analysis/MB_InfantMother_mobj.rds")
+
+stool_mobj = clone(MB_InfantMother_mobj$Stool$mobj)
+stool_mobj = stool_mobj$cal_abund()
+
+stool_mobj$sample_table$ID = glue("{stool_mobj$sample_table$MSPCode}-{stool_mobj$sample_table$Stage}")
+
+
+BM_RNA_meta2$Stage = factor(BM_RNA_meta2$Stage,levels = c("meconium","1/2 month","3/4 month","5/6 month") )
+BM_RNA_meta2$Stage2 = factor(glue("T{as.numeric(BM_RNA_meta2$Stage)-1}"))
+
+
+BM_RNA_meta2$ID = glue("{BM_RNA_meta2$PatientID}-{BM_RNA_meta2$Stage2}")
+
+
+commonSamples = intersect(stool_mobj$sample_table$ID,BM_RNA_meta2$ID)
+cli::cli_alert_success(glue("{length(commonSamples)} common samples betweeen 16S and RNA-seq identified"))
+```
+
+
+## Use only differential genes and microbial species
+
+```{r}
+degFiles = list.files("../data/BM_reAnalysis2/Analysis/Stool/Preterm_Term_noCovar",pattern = ".xlsx",recursive = T,full.names = T)
+degFiles = grep("Species",degFiles,value = T)
+names(degFiles) = gsub("_.*","",basename(degFiles))
+degFiles = as.list(degFiles)
+
+degSpecies = degFiles %>%
+  imap(.f = function(fin, tp){
+    
+    df = readxl::read_xlsx(fin)
+    
+    sig_species <- df %>%
+          filter(padj < 0.1 & abs(log2FC) >= 1) %>%
+          pull(Species) %>%
+          unique()
+    
+    return(sig_species)
+  }) %>%
+  unlist() %>%
+  unique()
+
+selected_term_species = c("s__Lactobacillus iners","s__Lactobacillus crispatus","s__Cutibacterium acnes",
+                             "s__Bifidobacterium longum","s__un_c__Bacilli_A",
+                             "s__un_g__Veillonella_A","s__Veillonella_A parvula",
+                             "s__Bacteroides_H_857956 fragilis")
+
+degSpecies = c(degSpecies, selected_term_species) %>%
+  unique()
+
+cli::cli_alert_success(glue("An initial list of {length(degSpecies)} species are selected"))
+```
+
+
+```{r}
+qvalthreshold = 1e-4
+fcthrehold=2
+
+degGenes = c()
+
+for(tp in names(DEG_term_res)){
+  #for(cmp in names(DEG_res_byTP[[tp]])){
+  
+  #deRes = DEG_res_byTP[[tp]][[cmp]]$DE
+  deRes = DEG_term_res[[tp]]$DE
+  deRes$log2FC = deRes$log2FC
+
+  sigdeg = subset(deRes, abs(log2FC) >=  log2(fcthrehold) & FDR < qvalthreshold)
+  
+  degGenes = c(degGenes,sigdeg$geneSymbol )
+  
+  #}
+}
+
+degGenes =  unique(degGenes)
+
+cli::cli_alert_success(glue("An initial list of {length(degGenes)} genes are selected"))
+```
+
+
+```{r}
+qvalthreshold = 1e-4
+fcthrehold=2
+
+degGenes_preTerm_vs_term = c()
+
+for(tp in names(DEG_res_byTP)){
+  for(cmp in names(DEG_res_byTP[[tp]])){
+  
+  deRes = DEG_res_byTP[[tp]][[cmp]]$DE
+  deRes$log2FC = -deRes$log2FC
+
+  sigdeg = subset(deRes, abs(log2FC) >=  log2(fcthrehold) & FDR < qvalthreshold)
+  
+  degGenes_preTerm_vs_term = c(degGenes_preTerm_vs_term,sigdeg$geneSymbol )
+  }
+}
+
+degGenes_preTerm_vs_term =  unique(degGenes_preTerm_vs_term)
+
+cli::cli_alert_success(glue("An initial list of {length(degGenes_preTerm_vs_term)} genes is selected"))
+```
+
+
+```{r}
+degGenes =  unique(c(degGenes,degGenes_preTerm_vs_term))
+
+cli::cli_alert_success(glue("An initial list of {length(degGenes)} genes are selected"))
+```
+
+
+```{r}
+suppressPackageStartupMessages(require(mixOmics))
+
+species_cpt = stool_mobj$taxa_abund$Species
+if(all(rownames(stool_mobj$sample_table) == colnames(species_cpt))){
+  colnames(species_cpt) =   stool_mobj$sample_table$ID
+}else{
+  cli::cli_abort("Make sure the name match")
+}
+
+
+expr_touse = BM_v$E
+if(all(colnames(expr_touse) == BM_RNA_meta2$SampleID)){
+  colnames(expr_touse) = BM_RNA_meta2$ID  
+}
+
+term_preterm_ids = BM_RNA_meta2 %>%
+  #filter(Group %in% c("Term","Preterm")) %>%
+  filter(Group %in% c("Term")) %>%
+  dplyr::pull(ID)
+
+term_preterm_grp = BM_RNA_meta2 %>%
+  filter(Group %in% c("Term")) %>%
+  dplyr::pull(Stage2)
+
+
+species_cpt = species_cpt[,term_preterm_ids]
+
+species_cpt = vegan::decostand(t(species_cpt),method="hellinger",pseudocount=1,logbase = 2,MARGIN=1) %>% t()
+species_cpt= 100 * species_cpt
+rownames(species_cpt) = gsub(".*\\|s_","s_",rownames(species_cpt))
+
+species_cpt = species_cpt[degSpecies,]
+
+
+rs = rowSums(species_cpt >0)
+
+nzv <- nearZeroVar(t(species_cpt),uniqueCut=10)
+
+kp = setdiff(1:nrow(species_cpt), nzv$Position)
+species_cpt = species_cpt[kp,]
+
+
+expr_touse = expr_touse[degGenes,term_preterm_ids]
+
+
+data = list(
+  "Expression" = t(expr_touse),
+  "Microbiome" = t(species_cpt)
+)
+
+Y = factor(term_preterm_grp)
+
+
+design = matrix(0.1, ncol = length(data), nrow = length(data), 
+              dimnames = list(names(data), names(data)))
+diag(design) = 0 # set diagonal to 0s
+
+
+diablo.bm <- block.plsda(data, Y, ncomp = 10, design = design)
+
+set.seed(123) 
+perf.diablo.bm = perf(diablo.bm, validation = 'Mfold', folds = 3, nrepeat = 5)
+plot(perf.diablo.bm)
+```
+
+
+```{r}
+nComp = 4
+
+
+test.keepX = list ( Expression = c(round(seq(5,40,length.out=15))),
+                    Microbiome  = c(round(seq(5,min(ncol(data$Microbiome),18),length.out=8)))
+                  )
+    
+
+tune.diablo <- tune.block.splsda(data, Y, 
+                                     ncomp = nComp, 
+                                     test.keepX = test.keepX, 
+                                     design = design,
+                                     validation = 'Mfold', 
+                                progressBar = TRUE,
+                                     folds = 3, 
+                                     nrepeat = 5, 
+                                     BPPARAM = BiocParallel::SnowParam(workers = 6),
+                                     dist = "max.dist"
+                                     )
+
+list.keepX <- tune.diablo$choice.keepX
+list.keepX
+```
+
+
+```{r fig.height=20, fig.width=20}
+#list.keepX$Microbiome[1] = ifelse(list.keepX$Microbiome[1] <=10,15,list.keepX$Microbiome[1])
+
+MyResult.diablo <- block.splsda(data, Y, 
+                          ncomp = nComp, 
+                          keepX = list.keepX, 
+                          design = design)
+
+pdf("../figures/tmp.pdf",width = 20,height = 20)
+plot.new()
+tmp = cimDiablo(MyResult.diablo)
+dev.off()
+
+cim_mat = tmp$mat
+
+cim_mat = t(cim_mat)
+      
+omics = sapply(rownames(cim_mat), function(x){
+  for(dt in names(MyResult.diablo$X)){
+    if(x %in% colnames(MyResult.diablo$X[[dt]])){
+      return(dt)    
+    }
+  }
+})
+
+omics_col = c(Expression = "#FFF568", Microbiome = "#D3CAEB")
+
+row_ha = rowAnnotation(Omics = omics,
+                         col = list(
+                           Omics = omics_col
+                           ),
+                         gp = gpar(col = "black")
+                         )
+
+grp_cols = SCP::palette_scp(MyResult.diablo$Y,palette = "Dark2")
+  
+features_meta = data.frame(Visit = MyResult.diablo$Y)
+rownames(features_meta) = colnames(cim_mat)
+  
+anno_cols = list(Visit=grp_cols[levels(MyResult.diablo$Y)])
+names(anno_cols$Visit) = levels(MyResult.diablo$Y)
+
+col_anno = HeatmapAnnotation(df = features_meta,
+                         col = anno_cols,
+                          annotation_name_side = "left",
+                         #annotation_legend_param = anno_legend_param,
+                         gp = gpar(col = "black")
+                         )
+  
+my_palette <- colorRampPalette(rev(brewer.pal(11, "RdBu")))(11)
+my_palette[6] = "white"
+color_mapping <- colorRamp2(seq(-2, 2, length.out = 11), my_palette)
+
+  
+
+ht = Heatmap(cim_mat,
+               left_annotation = row_ha, 
+               top_annotation = col_anno, 
+               border = T,
+               show_column_names = F,
+               show_row_dend = F,
+               show_column_dend = F,
+               split = 2, 
+               #column_split = MyResult.diablo$Y,
+               cluster_column_slices = F,
+               name = "association",cluster_columns = F,
+               #column_title = tissue,
+               row_names_gp = gpar(fontsize = 8),
+               col = color_mapping)
+
+draw(ht)
+```
+
+```{r fig.height=5, fig.width=5}
+dout_integration = "../data/BM_reAnalysis2/Analysis/IntegrativeAnalysis"
+comp = 1
+varX =  do.call(cbind, lapply(MyResult.diablo$variates, function(i) i[, comp]))
+varX = as.data.frame(varX)
+varX$Group = MyResult.diablo$Y
+
+
+varX = varX[rownames(varX) != "MSP-030-T1",]
+varX = varX[rownames(varX) != "MSP-338-T0",]
+
+p = plotthis::DimPlot(varX,group_by = "Group",pt_size = 3,palette =  "qPBI",add_mark = T,mark_type = "ellipse") 
+
+cr = cor(varX$Expression, varX$Microbiome)
+
+p =  p + geom_text(data = data.frame(x = 1, y = -3, label = glue("r={round(cr,2)}")),
+              aes(x = x, y = y, label = label),size = 5)
+
+
+
+#ggsave(plot = p, filename = glue("{dout_integration}/Expression_16S_Correlation.pdf"),width = 5,height = 5)
+#ggsave(plot = p, filename = glue("{dout_integration}/Expression_16S_Correlation.png"),width = 5,height = 5)
+plot(p)
+```
+
+
+
+## Replot graphs
+
+```{r}
+require(igraph)
+require(graphlayouts)
+
+mytriangle <- function(coords, v=NULL, params) {
+  vertex.color <- params("vertex", "color")
+  if (length(vertex.color) != 1 && !is.null(v)) {
+  vertex.color <- vertex.color[v]
+  }
+  vertex.size <- 1/200 * params("vertex", "size")
+  if (length(vertex.size) != 1 && !is.null(v)) {
+  vertex.size <- vertex.size[v]
+  }
+  symbols(x=coords[,1], y=coords[,2], bg=vertex.color,
+  stars=cbind(vertex.size, vertex.size, vertex.size),
+  add=TRUE, inches=FALSE)
+}
+
+add_shape("triangle", clip=shapes("circle")$clip,plot=mytriangle)
+
+
+get_top_nodes <- function(graph, group, n = 5) {
+  subgraph <- induced_subgraph(graph, V(graph)$group == group)
+  degree_centrality <- degree(subgraph)  
+  top_nodes <- names(sort(degree_centrality, decreasing = TRUE)[1:n])
+  return(top_nodes)
+}
+```
+
+
+# Get weights of the selected genes 
+
+```{r}
+selectegenes_diablo <- build_diablo(
+  stool_mobj          = stool_mobj,
+  BM_v                = BM_v,
+  BM_RNA_meta2        = BM_RNA_meta2,
+  degSpecies          = degSpecies,
+  degGenes            = c(term_selected_genes$Gene,term_vs_term_selected_genes),
+  group_to_use        = "Term",
+  ncomp               = 4,
+  comp_plot           = 1,
+  selected_gene_vectors = list(Expression = c(term_selected_genes$Gene,term_vs_term_selected_genes)) 
+)
+```
+
+
+```{r fig.height=10, fig.width=10}
+dout_integration = "../data/BM_reAnalysis2/Analysis/IntegrativeAnalysis"
+fs::dir_create(dout_integration)
+
+MyResult.diablo2 = MyResult.diablo
+
+
+#pos = which(rownames(MyResult.diablo2$loadings$Expression) %in% c(term_selected_genes$Gene,term_vs_term_selected_genes))
+
+
+for(g in rownames(selectegenes_diablo$loadings$Expression)){
+  if(g %in% rownames(MyResult.diablo2$loadings$Expression)){
+    if(all(MyResult.diablo2$loadings$Expression[g,] ==0)) {
+      MyResult.diablo2$loadings$Expression[g,] =  selectegenes_diablo$loadings$Expression[g,]
+    }  
+  }
+}
+
+
+
+g = mixOmics::network(MyResult.diablo2,blocks = c(1,2), cutoff = 0,size.node=0.05, 
+          layout.fun = layout_with_mds, 
+          lwd.edge = 2,
+          color.edge = colorRampPalette(c("#ff0000", "white", "#008000"))(6), 
+          plot.graph = F,show.color.key = F)
+
+
+
+E(g$gR)$association = E(g$gR)$weight
+thr = quantile(abs(E(g$gR)$weight),0.80)
+
+#pdf(file = glue("{dout_integration}/Term_vs_Preterm_Network_original.pdf"), width =15, height = 15)
+# remove all margins
+par(mar = c(0, 0, 0, 0), oma = c(0, 0, 0, 0))
+g = network(MyResult.diablo2, blocks = c(1,2), 
+            cutoff = thr,
+            size.node=0.05, 
+            layout.fun = layout_with_mds,
+            color.edge = colorRampPalette(c("#ff0000", "white", "#008000"))(6),
+            lwd.edge = 2,
+            plot.graph = T,
+            show.color.key = T)
+#dev.off()
+
+
+g = network(MyResult.diablo2, blocks = c(1,2), 
+            cutoff = thr,
+            size.node=0.05, 
+            layout.fun = layout_with_mds,
+            color.edge = colorRampPalette(c("#ff0000", "white", "#008000"))(6),
+            lwd.edge = 2,
+            plot.graph = F,
+            show.color.key = T)
+
+V(g$gR)$shape[V(g$gR)$group == "Microbiome"] = "square"
+V(g$gR)$shape[V(g$gR)$group == "Expression"] = "circle"
+
+g2 = g$gR
+
+
+V(g2)$color[V(g2)$group == "Microbiome"] = "#F2C811"
+V(g2)$color[V(g2)$group == "Expression"] = "#8C57A2FF"
+
+
+assoc_mat = igraph::as_adjacency_matrix(g$gR,attr = "weight") %>% as.matrix()
+
+E(g2)$weight = abs(E(g2)$weight) 
+
+V(g2)$name = V(g2)$label
+subgraphs <- decompose(g2, mode="strong")
+layouts <- lapply(subgraphs, layout_nicely)
+lay <- merge_coords(subgraphs, layouts)
+
+g3 <- disjoint_union(subgraphs)
+
+
+
+weighted_degree <- degree(g3, mode = "out")
+
+# Get the top 8 nodes with highest weighted degree for each component
+#top_nodes <- lapply(subgraphs, function(subgraph) {
+#  top <- head(names(sort(degree(subgraph, mode = "out"),decreasing = T)),20)
+#  return(top)
+#})
+
+top_nodes <- lapply(unique(V(g3)$group), function(group) {
+  subgraph <- induced_subgraph(g3, V(g3)$group == group)
+  top <- head(sort(betweenness(subgraph), decreasing = TRUE),15) %>% names()
+  return(top)
+}) 
+
+# Create a vector to store node sizes, initialized with a larger size (e.g., 5)
+node_sizes <- rep(4, vcount(g3))
+
+# Set the node sizes for top nodes in each component to an even larger size
+for (i in 1:length(top_nodes)) {
+  top <- top_nodes[[i]]
+  node_sizes[V(g3)$label %in% top] <- 10  # Set larger size for top nodes
+}
+
+# Set global transparency value (alpha)
+global_alpha <- 0.7  # Adjust transparency here (0 is fully transparent, 1 is fully opaque)
+
+E(g3)$weight = 10 * E(g3)$weight / max(E(g3)$weight) # Normalize edge weights to [0, 1]
+dd2 = layout_with_centrality(g = g3,cent =  alpha_centrality(g3))
+bb <- layout_as_backbone(g3, keep = 0.9)
+dout_integration = glue("{dout}/IntegrativeAnalysis")
+
+lbl = V(g3)$label
+lbl[!lbl %in% c(term_selected_genes$Gene,top_nodes[[2]],selected_term_species)] = ""
+
+plot(g3, 
+     layout = bb$xy, 
+     vertex.label.dist = ifelse(V(g3)$label %in% unlist(top_nodes), 0, 0), 
+     vertex.size = node_sizes, # Set node size based on weighted degree
+     vertex.label = lbl,
+     edge.curved = 0.1,
+     vertex.label.cex = 0.9,
+     edge.color= adjustcolor(E(g3)$color, alpha.f = global_alpha), # Set edge color with transparency
+     vertex.color = adjustcolor(V(g3)$color, alpha.f = global_alpha) # Set node color with transparency
+     )
+
+```
+
+
+```{r fig.height=10, fig.width=10}
+pdf(file = glue("../data/BM_reAnalysis2/Analysis/IntegrativeAnalysis//Term_final_Network_v3.pdf"), width =10, height = 10)
+plot(g3, 
+     layout = bb$xy, 
+     vertex.label.dist = ifelse(V(g3)$label %in% unlist(top_nodes), 0, 0), 
+     vertex.size = node_sizes, # Set node size based on weighted degree
+     vertex.label = lbl,
+     edge.curved = 0.1,
+     vertex.label.cex = 0.9,
+     edge.color= adjustcolor(E(g3)$color, alpha.f = global_alpha), # Set edge color with transparency
+     vertex.color = adjustcolor(V(g3)$color, alpha.f = global_alpha) # Set node color with transparency
+     )
+dev.off()
+
+```
+
+
+
+
+
+```{r fig.height=10, fig.width=6}
+col_fun1 <- colorRamp2(
+  c(-0.4, 0, 0.4),
+  c("#3FA9F5", "white", "#FF931E")
+)
+
+assoc_mat = igraph::as_adjacency_matrix(g$gR,attr = "weight") %>% as.matrix()
+
+omics = sapply(rownames(assoc_mat), function(x){
+  x = gsub("_Microbiome|_Expression","",x)
+  for(dt in names(MyResult.diablo$X)){
+    if(x %in% colnames(MyResult.diablo$X[[dt]])){
+      return(dt)    
+    }
+  }
+})
+
+assoc_mat_interOmics = assoc_mat[omics == "Expression", omics== "Microbiome"]
+
+colnames(assoc_mat_interOmics) = gsub("_Microbiome|_Expression","",colnames(assoc_mat_interOmics))
+rownames(assoc_mat_interOmics) = gsub("_Microbiome|_Expression","",rownames(assoc_mat_interOmics))
+
+colnames(assoc_mat_interOmics) = gsub("[kpcofgs]__","",colnames(assoc_mat_interOmics))
+rownames(assoc_mat_interOmics) = gsub("[kpcofgs]__","",rownames(assoc_mat_interOmics))
+
+
+pos  = which(rownames(assoc_mat_interOmics) %in% term_selected_genes$Gene)
+
+
+
+ha = rowAnnotation(foo = anno_mark(at = pos, 
+                                   labels = rownames(assoc_mat_interOmics)[pos],
+                                   labels_gp = gpar(fontsize=12)
+                                   )
+                   )
+
+
+ht = Heatmap(
+  assoc_mat_interOmics,
+  border       = TRUE,
+  right_annotation = ha,
+  col          = col_fun1,
+  rect_gp      = gpar(col = "white", lwd = 1.5),
+  border_gp    = gpar(col = "gray20", lty = 1, lwd = 1.2),
+  row_gap      = unit(1.5, "mm"),
+  column_gap   = unit(1.5, "mm"),
+  row_names_gp = gpar(fontsize = 8),
+  column_names_gp = gpar(fontsize = 8),
+  show_row_names = F,
+  show_column_dend = F,
+  show_row_dend = F,
+  name = "Association"
+)
+
+
+draw(ht,heatmap_legend_side = "right",column_title = "Transcriptome-microbiome association",column_title_gp = gpar(fontsize = 14,fontface = "bold"))
+```
+
+
+```{r}
+dout_integration="../data/BM_reAnalysis2/Analysis/IntegrativeAnalysis"
+
+pdf(glue("{dout_integration}/Association_heatmap_v3.pdf"),width = 6,height = 10)
+draw(ht,heatmap_legend_side = "right",column_title = "Partial correlations between selected features",column_title_gp = gpar(fontsize = 14,fontface = "bold"))
+dev.off()
+
+png(glue("{dout_integration}/Association_heatmap_v3.png"),width = 6,height = 10,res = 300,units = "in")
+draw(ht,heatmap_legend_side = "right",column_title = "Partial correlations between selected features",column_title_gp = gpar(fontsize = 14,fontface = "bold"))
+dev.off()
+```
+
+
+```{r}
+assoc_mat_interOmics.df = assoc_mat_interOmics %>%
+  data.frame() %>%
+  rownames_to_column(var = "Gene") 
+
+writeExcelSheet(data = assoc_mat_interOmics.df,sheetName = "Association_Matrix",outputFilePath = glue("{dout_integration}/Term_Association_heatmap.xlsx"))
+```
+
+
+```{r fig.height=8, fig.width=15}
+all_features = selectegenes_diablo$names$colnames[1:2]
+
+loading_plts = list()
+
+for(comp in 1:2){
+  
+  varContrib = plotLoadings(selectegenes_diablo, comp = comp, 
+                            contrib = 'max', 
+                            method = 'mean',
+                            size.name = 1,
+                            size.legend = 1.5,
+                            border = TRUE,
+                            ndisplay = 15)
+  
+  plts = c()
+  for(omics in names(varContrib)){
+    df = varContrib[[omics]] %>%
+      rownames_to_column(var = "gene")
+
+    all_features[[omics]] = c(all_features[[omics]], df$gene) %>% unique()
+    
+    o = order(df$importance)
+    df$gene = factor(df$gene, levels = df$gene[o])
+    
+    if(nrow(df)>20){
+      df = df %>% arrange(-importance)
+      
+      top10 = head(df,15)
+      bellow10 = tail(df,15)
+      
+      df = rbind(top10,bellow10)
+      df$gene = droplevels(df$gene)
+    }
+    
+    plts[[omics]] = ggplot(df, aes(x=importance, y=gene,fill=GroupContrib)) +
+      geom_bar(stat = "identity") +
+      theme_scp() +
+      #see::scale_fill_okabeito() +
+      scale_fill_manual(values = as.character(plotthis::palette_list$qPBI)[1:4]) +
+      ggtitle(glue("{omics}"))
+  }
+  
+  plt =patchwork::wrap_plots(plts, nrow=1)
+  
+  loading_plts[[comp]] = plt
+
+  #ggsave(plot = plt,filename =  glue("{integrative_out2}/Diablo_plotLoadings_Comp{comp}.png"), width = 15, height = 5, units = "in")
+  #ggsave(plot = plt, filename = glue("{integrative_out2}/Diablo_plotLoadings_Comp{comp}.pdf"), width = 15, height = 5, units = "in")
+}
+
+plt_loading_combined = patchwork::wrap_plots(loading_plts, nrow=2)
+
+ggsave(plot = plt_loading_combined, filename = glue("{dout_integration}/Diablo_plotLoadings_Comp1-2.pdf"), width = 15, height = 10, units = "in")
+ggsave(plot = plt_loading_combined, filename = glue("{dout_integration}/Diablo_plotLoadings_Comp1-2.png"), width = 15, height = 10, units = "in")
+
+plt_loading_combined
+```
+
+
+## Preterm analysis
+
+
+```{r}
+degFiles = list.files("../data/BM_reAnalysis2/Analysis/Stool/Preterm_Term_noCovar",pattern = ".xlsx",recursive = T,full.names = T)
+degFiles = grep("Species",degFiles,value = T)
+names(degFiles) = gsub("_.*","",basename(degFiles))
+degFiles = as.list(degFiles)
+
+degSpecies2 = degFiles %>%
+  imap(.f = function(fin, tp){
+    
+    df = readxl::read_xlsx(fin)
+    
+    sig_species <- df %>%
+          filter(padj < 0.1 & abs(log2FC) >= 1) %>%
+          pull(Species) %>%
+          unique()
+    
+    return(sig_species)
+  }) %>%
+  unlist() %>%
+  unique()
+
+selected_preterm_species = c("s__Haemophilus_D_735815 parainfluenzae_K",
+                              "s__Haemophilus_D_735815 parainfluenzae_P",
+                              "s__Bacteroides_H_857956 fragilis",
+                              "s__Streptococcus vestibularis",
+                             "s__un_g__Escherichia",
+                             "s__un_g__Faecalibacterium",
+                             "s__un_g__Veillonella_A",
+                             "s__Veillonella_A parvula",
+                             "s__un_g__Klebsiella_724518",
+                             "s__Limosilactobacillus gastricus",
+                             "s__Faecalibacterium prausnitzii"
+                              )
+
+degSpecies2 = c(degSpecies2, selected_preterm_species) %>%
+  unique()
+
+cli::cli_alert_success(glue("An initial list of {length(degSpecies2)} species are selected"))
+```
+
+
+```{r}
+
+selectegenes_diablo_preterm <- build_diablo(
+  stool_mobj          = stool_mobj,
+  BM_v                = BM_v,
+  BM_RNA_meta2        = BM_RNA_meta2,
+  degSpecies          = degSpecies2,
+  degGenes            = c(term_selected_genes$Gene,term_vs_term_selected_genes,"FFAR2","PI3"),
+  group_to_use        = "Preterm",
+  ncomp               = 4,
+  comp_plot           = 1,
+  selected_gene_vectors = list(Expression = c(term_selected_genes$Gene,term_vs_term_selected_genes,"FFAR2","PI3")) 
+)
+```
+
+```{r fig.height=20, fig.width=20}
+suppressPackageStartupMessages({
+  require(mixOmics)
+  require(igraph)
+  require(graphlayouts)
+  require(ComplexHeatmap)
+  require(circlize)
+  require(dplyr)
+})
+
+
+preterm_net <- build_integration_network(
+  stool_mobj          = stool_mobj,
+  BM_v                = BM_v,
+  BM_RNA_meta2        = BM_RNA_meta2,
+  degSpecies          = degSpecies2,
+  degGenes            = unique(c(degGenes,"FFAR2","PI3")),
+  group_to_use        = "Preterm",
+  ncomp               = 4,
+  comp_plot           = 1,
+  quant_edge = thr,
+  selectegenes_diablo = selectegenes_diablo_preterm,
+  selectedspecies = selected_preterm_species,
+  heatmap_highlight_genes = c(term_vs_term_selected_genes,"FFAR2","PI3")
+)
+```
+
+
+```{r}
+degree_tbl = tibble(
+  Comparison    = "Term",
+  node   = V(g3)$name %||% V(g3)$label,
+      type   = recode(V(g3)$group,
+                      "Microbiome" = "Bacteria",
+                      "Expression" = "Gene",
+                      .default = V(g3)$group),
+      degree = igraph::degree(g3, mode = "all"),
+      betweenness = igraph::betweenness(g3, directed =  FALSE,normalized = F,weights = V(g3)$weight),
+      eigen_centrality = igraph::eigen_centrality(g3, directed =  FALSE,scale = T)$vector
+)
+
+writeExcelSheet(data = degree_tbl,sheetName = "Association_Network",outputFilePath = glue("{dout_integration}/Term_final_Network.xlsx"))
+
+```
+
+
+
+
+
+
+
+```{r}
+preterm_degree_tbl = preterm_net$degree_table
+head(preterm_degree_tbl)
+```
+
+
+
+```{r fig.height=4, fig.width=8}
+combined_netFeatures = rbind(degree_tbl,preterm_degree_tbl)
+
+net_plts = list()
+for(feature in c("degree","betweenness","eigen_centrality")){
+  net_plts[[feature]] = plotthis::BoxPlot(combined_netFeatures, x="type",y=feature,group_by = "Comparison",palette = "Accent",comparisons = TRUE,title = feature)
+}
+
+
+p3 = patchwork::wrap_plots(net_plts,ncol = 3,guides = "collect")
+
+ggsave(plot = p3, filename = glue("{dout_integration}/Preterm_vs_Term_network_features.pdf"),width = 8,height = 4)
+ggsave(plot = p3, filename = glue("{dout_integration}/Preterm_vs_Term_network_features.png"),width = 8,height = 4)
+
+p3
+```
+
+
+
+```{r fig.height=8, fig.width=12}
+combined_netFeatures = combined_netFeatures %>%
+  dplyr::arrange(Comparison,type, eigen_centrality)
+
+
+preterm_degree_tbl_lst = lapply(split(combined_netFeatures, combined_netFeatures$Comparison) , function(df) {
+  lapply(split(df, df$type), function(x)tail(x,15)) %>%
+  bind_rows()
+}) %>%
+  bind_rows()
+
+
+preterm_degree_tbl_lst$node = gsub("_Expression|_Microbiome","",preterm_degree_tbl_lst$node)
+
+
+preterm_degree_tbl_lst$node = gsub("[sgof]__","",preterm_degree_tbl_lst$node)
+
+
+
+plts= split(preterm_degree_tbl_lst, preterm_degree_tbl_lst$Comparison) %>%
+  imap(.f = function(df,cmp){
+    p = plotthis::BarPlot(df,cmp, 
+                          x = "node",
+                          y="eigen_centrality",
+                          group_by = "type",
+                          split_by = "type",
+                          palette = "qPBI",
+                          flip = T,
+                          legend.position = "bottom",
+                          aspect.ratio = 1.1,ncol = 1)
+    return(p)
+  })
+
+p4 = patchwork::wrap_plots(plts,ncol = 2,guides = "collect")
+
+# 
+
+dout_integration="../data/BM_reAnalysis2/Analysis/IntegrativeAnalysis"
+ggsave(plot = p4, filename = glue("{dout_integration}/Preterm_vs_Term_top_connected_features.pdf"),width = 12,height = 8)
+ggsave(plot = p4, filename = glue("{dout_integration}/Preterm_vs_Term_top_connected_features.png"),width = 12,height = 8)
+
+
+p4
+
+
+```
+
+
+
+## Term vs Preterm
+
+```{r}
+BM_RNA_meta3 = BM_RNA_meta2
+BM_RNA_meta3$Stage2 = BM_RNA_meta3$Group
+
+selectegenes_diablo_preterm_vs_term <- build_diablo(
+  stool_mobj          = stool_mobj,
+  BM_v                = BM_v,
+  BM_RNA_meta2        = BM_RNA_meta3,
+  degSpecies          = unique(c(degSpecies,degSpecies2)),
+  degGenes            = c(term_selected_genes$Gene,term_vs_term_selected_genes,"FFAR2","PI3"),
+  group_to_use        = c("Term","Preterm"),
+  ncomp               = 4,
+  comp_plot           = 1,
+  output_dir = "../data/BM_reAnalysis2/Analysis/IntegrativeAnalysis/Preterm_vs_Term",
+  selected_gene_vectors = list(Expression = c(term_selected_genes$Gene,term_vs_term_selected_genes,"FFAR2","PI3")) 
+)
+```
+
+```{r fig.height=20, fig.width=20}
+suppressPackageStartupMessages({
+  require(mixOmics)
+  require(igraph)
+  require(graphlayouts)
+  require(ComplexHeatmap)
+  require(circlize)
+  require(dplyr)
+})
+
+
+
+preterm_net <- build_integration_network(
+  stool_mobj          = stool_mobj,
+  BM_v                = BM_v,
+  BM_RNA_meta2        = BM_RNA_meta3,
+  degSpecies          =  unique(c(degSpecies,degSpecies2)),
+  degGenes            = unique(c(degGenes,"FFAR2","PI3")),
+  group_to_use        = c("Term","Preterm"),
+  ncomp               = 4,
+  comp_plot           = 1,
+  output_dir = "../data/BM_reAnalysis2/Analysis/IntegrativeAnalysis/Preterm_vs_Term",
+  quant_edge = thr,
+  selectegenes_diablo = selectegenes_diablo_preterm_vs_term,
+  selectedspecies = selected_preterm_species,
+  heatmap_highlight_genes = c(term_vs_term_selected_genes,"FFAR2","PI3")
+)
+```

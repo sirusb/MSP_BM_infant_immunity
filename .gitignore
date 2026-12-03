@@ -1,0 +1,36 @@
+# Local data, workspaces and generated results
+/data/
+/data-raw/
+/results/
+/figures/
+/Figures/
+/Supplementary Figures/
+*.RData
+*.rds
+*.h5ad
+*.qza
+*.qzv
+*.fastq*
+*.fq*
+*.bam
+*.bai
+*.xlsx
+*.docx
+*.pdf
+*.png
+*.svg
+*.html
+*.log
+__pycache__/
+*.pyc
+.Rhistory
+.Rproj.user/
+.ipynb_checkpoints/
+.venv/
+renv/library/
+/single_cell/*.tsv
+/single_cell/*.tsv.gz
+/single_cell/*.json
+/single_cell/grouped_timepoint_proportions/
+/single_cell/plot_backups/
+/microbiome/qiime2/params.json

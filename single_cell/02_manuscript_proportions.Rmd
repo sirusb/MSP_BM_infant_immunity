@@ -1,0 +1,99 @@
+---
+title: "Single-cell proportions in term and preterm infants"
+author: "Mohamed Nadhir Djekidel"
+date: "2026-11-09"
+output: html_document
+---
+
+## Install packages
+
+```{r}
+suppressPackageStartupMessages(require(tidyverse))
+suppressPackageStartupMessages(require(glue))
+suppressPackageStartupMessages(require(ggplot2))
+suppressPackageStartupMessages(require(microeco))
+suppressPackageStartupMessages(require(MicrobiotaProcess))
+suppressPackageStartupMessages(require(patchwork))
+suppressPackageStartupMessages(require(tidyplots))
+
+source("../R/utils.R")
+
+rev_dout = fs::dir_create("../data/BM_eBIOM_reviews")
+```
+
+
+
+# scRNA-seq expression
+
+
+```{r}
+term_scRNAseq_proportions = readr::read_tsv(file.path(Sys.getenv("BM_SINGLE_CELL_OUTPUT", unset = "."), "grouped_timepoint_proportions/merged_scanpy_sample_proportions_with_timepoints.tsv"),show_col_types = FALSE)
+
+term_scRNAseq_proportions_2months = term_scRNAseq_proportions |>
+  dplyr::filter(within_2_months == TRUE) |>
+  dplyr::filter(LS_L1 != "Unassigned")
+
+
+ggplot(term_scRNAseq_proportions_2months, aes(x=cohort,y=percent,fill=cohort)) +
+  geom_boxplot(outliers = FALSE) +
+  facet_wrap(~LS_L1,scales="free_y") +
+  plotthis::theme_this()
+```
+
+```{r fig.height=10, fig.width=10}
+term_scRNAseq_proportions_2months$cohort = factor(term_scRNAseq_proportions_2months$cohort,
+                                                  levels = c("Term","Preterm"))
+
+term_scRNAseq_proportions_2months |>
+   tidyplot(x = cohort, y = percent, color = cohort) |> 
+  add_boxplot() |>
+  add_mean_dash() |> 
+  add_sem_errorbar() |> 
+  add_data_points() |> 
+  add_test_asterisks(hide_info = TRUE) |>
+  adjust_colors(colors_discrete_alger) |>
+  split_plot(by = LS_L1, ncol = 5) |>
+  save_plot(filename = glue("{rev_dout}/cellTypes_proportions.pdf"),units = "in",width = 10,height = 10)
+
+```
+
+## Check different cell-types dynamic
+
+```{r fig.height=10, fig.width=10}
+term_scRNAseq_proportions_selected = term_scRNAseq_proportions |>
+  dplyr::filter(!is.na(Infant_age_group), cohort == "Term") |>
+  dplyr::filter(LS_L1 != "Unassigned")
+
+term_scRNAseq_proportions_selected |>
+  tidyplot(x = Infant_age_group, y = percent, color = Infant_age_group) |> 
+  add_data_points() |>
+  add_mean_dash() |>
+  add_mean_line(group = cohort) |>
+  add_mean_dot() |>
+  adjust_colors(colors_discrete_alger) |>
+  adjust_x_axis(rotate_labels  = TRUE) |>
+  split_plot(by = LS_L1, ncol = 5) |>
+  save_plot(filename = glue("{rev_dout}/Term_cellTypes_proportions.pdf"),units = "in",width = 10,height = 10)
+```
+
+
+```{r fig.height=10, fig.width=10}
+preterm_scRNAseq_proportions_selected = term_scRNAseq_proportions |>
+  dplyr::filter(cohort == "Preterm") |>
+  dplyr::filter(LS_L1 != "Unassigned") |>
+  dplyr::mutate(timepoint = factor(timepoint,levels = c("1 week","1 month","2 months"))
+                )
+
+
+
+preterm_scRNAseq_proportions_selected |>
+  tidyplot(x = timepoint, y = percent, color = timepoint) |> 
+  add_data_points() |>
+  add_mean_dash() |>
+  add_mean_line(group = cohort) |>
+  add_mean_dot() |>
+  adjust_colors(colors_discrete_alger) |>
+  adjust_x_axis(rotate_labels  = TRUE) |>
+  split_plot(by = LS_L1, ncol = 5)  |>
+  save_plot(filename = glue("{rev_dout}/Preterm_cellTypes_proportions.pdf"),units = "in",width = 10,height = 10)
+```

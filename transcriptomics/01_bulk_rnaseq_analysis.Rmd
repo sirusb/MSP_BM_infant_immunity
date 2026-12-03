@@ -1,0 +1,2728 @@
+---
+title: "Infant blood bulk RNA-seq analysis"
+author: "Mohamed Nadhir Djekidel"
+date: "2025-08-27"
+output: html_document
+---
+
+# Load libraries
+
+```{r loadLibraries}
+suppressPackageStartupMessages(require(DESeq2))
+suppressPackageStartupMessages(require(tidyverse))
+suppressPackageStartupMessages(require(glue))
+suppressPackageStartupMessages(require(readxl))
+suppressPackageStartupMessages(require(ggplot2))
+suppressPackageStartupMessages(require(ggsci))
+suppressPackageStartupMessages(require(ComplexHeatmap))
+suppressPackageStartupMessages(require(edgeR))
+suppressPackageStartupMessages(require(FactoMineR))
+suppressPackageStartupMessages(require(factoextra))
+suppressPackageStartupMessages(require(plotly))
+suppressPackageStartupMessages(require(purrr))
+
+suppressPackageStartupMessages(require(SCP))
+suppressPackageStartupMessages(require(Seurat))
+
+source("../R/utils.R")
+
+dout_rna ="../data/BM_RNAseq_v2"
+fs::dir_create(dout_rna)
+```
+
+## Load Microbiome metadata
+
+```{r}
+BM_16_meta = readr::read_tsv("../data-raw/metadata.tsv")
+```
+
+```{r}
+convert_id <- function(id) {
+  
+  temp_id <- gsub("MSP-5-(\\d{3})-Blood-(\\d{3})_\\d+.*", "I\\1-\\2", id)
+  converted_id <- gsub("-0(\\d{2})$", "-\\1", temp_id)
+  return(converted_id)
+}
+```
+
+
+```{r}
+RNAseq_metadata = list()
+
+RNAseq_metadata = list(
+  TB_PTB = readxl::read_xlsx("../data-raw/Complete_BaselineData.xlsx",sheet = "Preterm-term combined"),
+  GDM = readxl::read_xlsx("../data-raw/Complete_BaselineData.xlsx",sheet = "GDM"),
+  GDM_control = readxl::read_xlsx("../data-raw/Complete_BaselineData.xlsx",sheet = "GDM Control")
+)
+
+commonCols = intersect(colnames(RNAseq_metadata[[1]]), colnames(RNAseq_metadata[[2]]))
+commonCols = intersect(colnames(RNAseq_metadata[[3]]), commonCols)
+
+RNAseq_metadata = lapply(RNAseq_metadata, function(df) df[,commonCols])
+
+
+RNAseq_metadata_combined = rbind(RNAseq_metadata[[1]], RNAseq_metadata[[2]])
+RNAseq_metadata_combined = rbind(RNAseq_metadata_combined, RNAseq_metadata[[3]])
+```
+
+
+```{r}
+Samples_SequencingInfo = readxl::read_xlsx("../data-raw/PostQC_Combined MSP processed RNA samples.xlsx")
+colnames(Samples_SequencingInfo) = make.names(colnames(Samples_SequencingInfo))
+
+Samples_SequencingInfo = Samples_SequencingInfo[grepl("MSP-5-",Samples_SequencingInfo$Original.Sample.Name),]
+
+Samples_SequencingInfo$LIMS.ID = gsub("\\s+","",Samples_SequencingInfo$LIMS.ID)
+
+```
+
+```{r}
+SelectedRNAseq_samples = readxl::read_xlsx("../data-raw/Selected baby blood samples 1.xlsx")
+```
+
+
+
+
+
+## Load gene expression counts
+
+```{r}
+geneExprFiles <- list.files("../data-raw/Infant blood/Combined_counts/",pattern = ".txt",full.names = TRUE)
+names(geneExprFiles) = gsub(".combined.*counts.txt","", basename(geneExprFiles))
+
+Combined_counts <- geneExprFiles %>%
+  imap(.f= function(f,batch){
+    cli::cli_h1(batch)
+    df = readr::read_tsv(f,show_col_types = FALSE)
+    return(df)
+  })
+
+Combined_counts <- Combined_counts %>%
+  purrr::reduce(dplyr::full_join, by = c("id", "symbol"))
+
+sampleLIMS = gsub(".*_","", colnames(Combined_counts)[-c(1:2)])
+```
+
+
+
+
+
+```{r}
+CombinedMeta <- geneExprFiles %>%
+  imap(.f= function(f,batch){
+    df = readr::read_tsv(f,show_col_types = FALSE)
+    
+    meta = tibble(SampleID = colnames(df)[-c(1:2)],
+                      NewID = sapply(colnames(df)[-c(1:2)], convert_id),
+                  LIMS =  gsub(".*_","",colnames(df)[-c(1:2)])
+                      )
+    meta$Batch=  batch
+    meta$libSize = colSums(data.matrix(df[,-c(1:2)]))
+    return(meta)
+  }) %>%
+  bind_rows() 
+
+CombinedMeta = CombinedMeta[grepl("MSP-5",CombinedMeta$SampleID),]
+
+pos = match(CombinedMeta$LIMS,Samples_SequencingInfo$LIMS.ID)
+
+CombinedMeta$Platform = Samples_SequencingInfo$Platform[pos]
+CombinedMeta$Platform[is.na(pos)] = "NextSeq"
+
+## For duplicates select the sample with the highest
+CombinedMeta2 = split(CombinedMeta, CombinedMeta$LIMS ) %>%
+  imap(.f = function(df,smp){
+    df = df[which.max(df$libSize),]
+    return(df)
+  }) %>%
+  bind_rows()
+
+
+CombinedMeta2$PatientID = gsub("MSP-5-(\\d+)-Blood-.*","MSP-\\1", CombinedMeta2$SampleID)
+
+#BM_RNA_meta = subset(CombinedMeta2, NewID %in% BM_16_meta$SampleID)
+
+BM_RNA_meta = subset(CombinedMeta2, PatientID %in% RNAseq_metadata_combined$MSPCode)
+
+pos = match(BM_RNA_meta$NewID, BM_16_meta$SampleID)
+
+BM_RNA_meta$Stage = BM_16_meta$Stage[pos]
+BM_RNA_meta$Group = BM_16_meta$Group[pos]
+BM_RNA_meta$Overall_Group = BM_16_meta$Overall_Group[pos]
+
+BM_RNA_meta = subset(BM_RNA_meta, !is.na(Stage))
+head(BM_RNA_meta)
+```
+
+
+## Get gene expression
+
+## Use Biomart to get the biotype of the genes
+
+```{r}
+suppressPackageStartupMessages(require(biomaRt))
+
+ensembl = useEnsembl(biomart="ensembl", dataset="hsapiens_gene_ensembl")
+
+
+annotation = Combined_counts[,1:2]
+colnames(annotation) = c("Ensembl_ID", "Gene_Symbol")
+gene_ids <- annotation$Ensembl_ID
+
+# Fetch biotypes for these genes
+biotype_data <- getBM(attributes = c("ensembl_gene_id", "gene_biotype","description"), 
+                      filters = "ensembl_gene_id", 
+                      values = gene_ids, 
+                      mart = ensembl)
+
+
+pos = match(annotation$Ensembl_ID, biotype_data$ensembl_gene_id)
+
+annotation$Biotype = ""
+annotation$Biotype = biotype_data$gene_biotype[pos]
+annotation$Description = biotype_data$description[pos]
+
+head(annotation)
+```
+
+```{r}
+table(annotation$Biotype) %>% sort()
+```
+
+
+```{r}
+annotation_tokeep = subset(annotation, Biotype %in% c("protein_coding","lncRNA","snRNA","miRNA") )
+```
+
+
+
+
+```{r}
+Combined_counts2 = subset(Combined_counts, id %in% annotation_tokeep$Ensembl_ID)
+
+Combined_counts.mat = fixGeneNames(Combined_counts2)
+
+noSufix_sampleIDS = gsub("(\\.\\w)*$","",colnames(Combined_counts.mat)) %>% unique()
+
+
+ids.tokeep = c()
+for(i in 1:length(noSufix_sampleIDS)){
+  smp = noSufix_sampleIDS[i]
+  
+  p = grep(smp, colnames(Combined_counts))
+  
+  if(length(p)>1){
+    libsize = colSums(Combined_counts[,p])
+    p = p[which.max(libsize)]
+  }
+  
+  ids.tokeep = c(ids.tokeep, p)
+}
+
+ids.tokeep = colnames(Combined_counts)[ids.tokeep]
+
+
+BM_RNA_Counts = Combined_counts.mat[,ids.tokeep]
+
+colnames(BM_RNA_Counts) = gsub("\\.\\w$","",colnames(BM_RNA_Counts))
+
+BM_RNA_Counts = BM_RNA_Counts[,BM_RNA_meta$SampleID]
+
+dim(BM_RNA_Counts)
+```
+
+
+## PCA analysis
+
+```{r}
+BM_RNA_meta2 = subset(BM_RNA_meta, libSize >= 100000)
+
+dge = DGEList(counts=BM_RNA_Counts[,BM_RNA_meta2$SampleID], 
+                  group= BM_RNA_meta2$Overall_Group)
+
+dge <- calcNormFactors(dge, method="TMMwsp")
+BM_exprs_cpm = edgeR::cpm(dge,log = FALSE)
+```
+
+
+## use voom
+
+```{r fig.height=10, fig.width=10}
+suppressPackageStartupMessages(require(ggbiplot))
+suppressPackageStartupMessages(require(factoextra))
+suppressPackageStartupMessages(require(FactoMineR))
+
+keep <- rowSums(cpm(BM_exprs_cpm) >= 1) >= 3
+dge <- dge[keep, , keep.lib.sizes=TRUE]
+
+
+BM_RNA_meta2$Group2 = gsub("\\s+","",BM_RNA_meta2$Group)
+
+TS = factor(BM_RNA_meta2$Group2)
+libSize = log1p(BM_RNA_meta2$libSize)
+Batch = factor(BM_RNA_meta2$Batch)
+
+BM_Design = model.matrix(~ 0 + TS + libSize )
+
+colnames(BM_Design) = gsub("^TS|^Mother","", colnames(BM_Design))
+
+
+BM_v <- voom(dge, BM_Design, plot = F)
+
+voom_PTB_topVar = getTopMAD(BM_v$E,topgenes = 500,log = FALSE)
+
+
+voom.PTB.pca = PCA(t(voom_PTB_topVar), graph = FALSE,ncp = 30)
+
+voom.PTB.pca = as.data.frame(voom.PTB.pca$svd$U)
+colnames(voom.PTB.pca) = glue("PC{1:ncol(voom.PTB.pca)}")
+voom.PTB.pca$Group = BM_RNA_meta2$Group2
+voom.PTB.pca$Stage = BM_RNA_meta2$Stage
+
+voom.PTB.pca$Stage = factor(voom.PTB.pca$Stage,levels = c("Birth","1/2 month","3/4 month","5/6 month") )
+voom.PTB.pca$Stage2 = factor(glue("T{as.numeric(voom.PTB.pca$Stage)-1}"))
+
+plt = plotthis::DimPlot(voom.PTB.pca,dims = c(1,3),
+                  group_by = "Stage2",
+                  pt_size = 4,
+                  split_by = "Group",
+                  add_mark = TRUE, 
+                  mark_linetype = 2,
+                  mark_alpha = 0.05,
+                  mark_type = "ellipse",
+                  palette = "qPBI",)
+
+ggsave(filename = glue("{dout_rna}/RNAseq_PCA_allTimePoints.pdf"),width = 10,height = 10,plot = plt)
+ggsave(filename = glue("{dout_rna}/RNAseq_PCA_allTimePoints.png"),width = 10,height = 10,plot = plt)
+
+plt
+```
+
+```{r fig.height=5, fig.width=5}
+voom.PTB.pca$TimePoint = voom.PTB.pca$Stage2
+plt2 = plotthis::RidgePlot(voom.PTB.pca, x='PC1',group_by = "TimePoint",
+                    pt_size = 4,reverse = T,
+                    palette = list("Reds", "Blues", "Greens", "Purples"),
+                    ,split_by = "Group")
+
+
+ggsave(filename = glue("{dout_rna}/RNAseq_PC1_samplesDistribution.pdf"),width = 5,height = 5, plot = plt2)
+ggsave(filename = glue("{dout_rna}/RNAseq_PC1_samplesDistribution.png"),width = 5,height = 5, plot = plt2)
+
+
+plt2
+```
+
+## Deconvolution analysis using quantiseq
+
+```{r fig.height=10, fig.width=16}
+suppressPackageStartupMessages(require(ggpubr))
+suppressPackageStartupMessages(require(immunedeconv))
+
+quantiseq_deconv = immunedeconv::deconvolute(2^BM_v$E, method = "quantiseq",tumor = FALSE)
+
+
+quantiseq_deconv.df = quantiseq_deconv %>%
+  pivot_longer(!cell_type,names_to = "Sample",values_to = "Proportion")
+
+quantiseq_deconv.df$Proportion = 100 * quantiseq_deconv.df$Proportion
+
+pos = match(quantiseq_deconv.df$Sample, BM_RNA_meta2$SampleID)
+
+quantiseq_deconv.df$Group = BM_RNA_meta2$Group[pos]
+quantiseq_deconv.df$Stage = BM_RNA_meta2$Stage[pos]
+
+quantiseq_deconv.df$Stage = factor(quantiseq_deconv.df$Stage,levels = c("Birth","1/2 month","3/4 month","5/6 month") )
+
+quantiseq_deconv.df$Group2 = glue("{quantiseq_deconv.df$Stage}_{quantiseq_deconv.df$Group}") %>% as.character()
+```
+
+
+```{r}
+quantiseq_deconv.lst = split(quantiseq_deconv.df, quantiseq_deconv.df$Group)
+
+writeListToExcelSheet(data_list = quantiseq_deconv.lst,outputFilePath =  "../data/BM_RNAseq_v2/quantiseq_Deconvolution_results.xlsx")
+```
+
+
+## Term vs Preterm DEG
+
+```{r fig.height=10, fig.width=12}
+suppressPackageStartupMessages(require(rstatix))
+suppressPackageStartupMessages(require(ggpubr))
+
+
+quantiseq_deconv.Term_Preterm = subset(quantiseq_deconv.df, Group %in% c("Term","Preterm") & cell_type != "uncharacterized cell")
+
+
+ quantiseq_deconv.Term_Preterm = quantiseq_deconv.Term_Preterm %>%
+   dplyr::group_by(Stage,cell_type,Group) %>%
+   dplyr::mutate(q99 = quantile(Proportion, 0.98)) %>%
+   dplyr::mutate(Proportion = ifelse(Proportion> q99,q99, Proportion)) 
+
+ 
+quantiseq_deconv.Term_Preterm$Group = factor(quantiseq_deconv.Term_Preterm$Group,levels = c("Term","Preterm"))
+ 
+p1 = plotthis::BoxPlot(quantiseq_deconv.Term_Preterm, x="Stage",y="Proportion", 
+                  group_by = "Group",
+                  facet_by = "cell_type",
+                  palette = "Bold",
+                  facet_scales = "free_y",add_point = T,
+                  stack = T,
+                  add_bg = TRUE, facet_ncol = 1,
+                  #bg_palette = "Dark2",  
+                  #comparisons = TRUE
+                  )
+
+
+p2 = plotthis::BoxPlot(quantiseq_deconv.Term_Preterm, x="Stage",y="Proportion", 
+                  group_by = "Group",
+                  facet_by = "cell_type",
+                  palette = "Bold",
+                  facet_scales = "free_y",
+                  add_point = T,
+                  stack = T,
+                  add_bg = TRUE, 
+                  facet_ncol = 1,
+                  #bg_palette = "Paired",
+                  bg_alpha = 0.1,  
+                  comparisons = TRUE
+                  )
+
+p3  = patchwork::wrap_plots(p1,p2,guides = "collect")
+
+ggsave(filename = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term_v1/Term_vs_Preterm_Deconvolution_boxplot.pdf",width = 12,height = 10,plot = p3)
+ggsave(filename = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term_v1/Term_vs_Preterm_Deconvolution_boxplot.png",width = 12,height = 10,plot = p3)
+
+p3
+```
+
+
+```{r fig.height=6, fig.width=5}
+p4 = quantiseq_deconv.Term_Preterm %>%
+    dplyr::group_by(Group, Stage, cell_type) %>%
+    dplyr::summarise(Proportion = sum(Proportion)) %>%
+    dplyr::ungroup() %>%
+    dplyr::group_by(Group, Stage) %>%
+    dplyr::mutate(Proportion = Proportion/sum(Proportion)) %>%
+    dplyr::mutate(Stage = factor(Stage, levels = rev(c("Birth","1/2 month","3/4 month","5/6 month")))) %>%
+    # plot as stacked bar chart
+    ggplot(aes(x = Stage, y = Proportion, fill = cell_type)) +
+    geom_bar(stat = "identity",color="black",size=0.1) +
+    facet_wrap(~Group,ncol=1) +
+    coord_flip() +
+    theme_scp() +
+    ggsci::scale_fill_flatui() +
+  ylab("Fraction (%)") +
+  theme(axis.text.x = element_text(angle = 90,hjust = 1,vjust = 0.5),
+        plot.title = element_text(hjust = 0.5),
+        legend.position = "bottom" ) +
+  guides(fill = guide_legend(nrow = 5, byrow = TRUE))
+
+
+ggsave(filename = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term_v1/Term_vs_Preterm_Deconvolution_average.pdf",width = 5,height = 6,plot = p4)
+ggsave(filename = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term_v1/Term_vs_Preterm_Deconvolution_average.png",width = 5,height = 6,plot = p4)
+
+p4
+```
+
+
+```{r fig.height=5, fig.width=8}
+quantiseq_deconv.Term_Preterm %>%
+    dplyr::group_by(Group, Stage, cell_type) %>%
+    dplyr::summarise(Proportion = sum(Proportion)) %>%
+    dplyr::ungroup() %>%
+    dplyr::group_by(Group, Stage) %>%
+    dplyr::mutate(Proportion = Proportion/sum(Proportion)) %>%
+    dplyr::mutate(Stage = factor(Stage, levels = rev(c("Birth","1/2 month","3/4 month","5/6 month")))) %>%
+    # plot as stacked bar chart
+    ggplot(aes(x = Stage, y = Proportion, fill = cell_type)) +
+    geom_bar(stat = "identity",color="black",size=0.1) +
+    #facet_wrap(~Group,ncol=1) +
+    coord_flip() +
+    theme_scp() +
+    ggsci::scale_fill_flatui() +
+  ylab("Fraction (%)") +
+  theme(axis.text.x = element_text(angle = 90,hjust = 1,vjust = 0.5),
+        plot.title = element_text(hjust = 0.5))
+```
+
+
+
+```{r fig.height=5, fig.width=15}
+quantiseq_deconv.stats.sig = split(quantiseq_deconv.Term_Preterm, quantiseq_deconv.Term_Preterm$cell_type) %>%
+  imap(.f = function(df,ct){
+      stt = df %>%
+        group_by(Stage) %>%
+          wilcox_test(Proportion ~ Group) %>%
+          add_xy_position() %>%
+          #filter(p < 0.05) %>%
+          mutate(Group = group1, Stage = Stage, cell_type=ct) 
+      return(stt)
+  }) %>%
+  do.call(what = "rbind") %>%
+  filter(cell_type !="uncharacterized cell")
+ 
+
+quantiseq_deconv.stats.sig$Stage = factor(quantiseq_deconv.stats.sig$Stage, levels = c("Birth", "1/2 month","3/4 month","5/6 month" ))
+quantiseq_deconv.Term_Preterm$Stage = factor(quantiseq_deconv.Term_Preterm$Stage, levels = c("Birth", "1/2 month","3/4 month","5/6 month" ))
+
+ 
+p1 = ggplot(filter(quantiseq_deconv.Term_Preterm, cell_type !="uncharacterized cell"), 
+            aes(x=Stage  ,y=Proportion, fill=Group)) +
+    geom_boxplot(width=0.8,outlier.alpha = 0.5,outlier.size = 0.5) +
+    facet_wrap(~cell_type,scales = "free_y",ncol = 5) +
+    xlab("") +
+    ylab("Proportion (%)") +
+    #scale_fill_brewer(palette = "Accent") +
+  see::scale_fill_oi() +
+  theme_scp() +
+  theme(legend.position = 'right',
+        axis.text.x =  element_text(face = "italic",color = "black",angle = 90,hjust = 1,vjust = 0.5), 
+        axis.text.y = element_text(color = "black")) +
+    labs(fill="Group") 
+ 
+
+
+quantiseq_deconv.stats.sig$xmin = as.numeric(quantiseq_deconv.stats.sig$Stage) - 0.4
+quantiseq_deconv.stats.sig$xmax = as.numeric(quantiseq_deconv.stats.sig$Stage) + 0.4
+
+quantiseq_deconv.stats.sig2 = subset(quantiseq_deconv.stats.sig, p < 0.05)
+ 
+p2 = p1 + 
+  geom_bracket(aes(label=round(p,4), y.position=0.9 * y.position, xmin=xmin, xmax =xmax),
+               #xmin=0.6, xmax=1.4,
+               bracket.shorten=0.4,coord.flip = F,
+               data=quantiseq_deconv.stats.sig2) 
+
+
+
+
+ggsave(filename = glue("{dout_rna}/BloodTranscriptome_DEG_Term_v1/Preterm_vs_Term_Deconvolution_significance.pdf"),width = 15,height = 5,plot = p2)
+ggsave(filename = glue("{dout_rna}/BloodTranscriptome_DEG_Term_v1/Preterm_vs_Term_Deconvolution_significance.png"),width = 15,height = 5,plot = p2)
+
+p2
+```
+
+
+## GDM vs GDM Control immune deconvolution
+
+```{r fig.height=10, fig.width=12}
+suppressPackageStartupMessages(require(dplyr))
+suppressPackageStartupMessages(require(ggplot2))
+suppressPackageStartupMessages(require(rstatix))
+suppressPackageStartupMessages(require(ggpubr))
+
+# Subset and cap extreme proportions (winsorize at 98th percentile per cell_type/stage/group)
+gdm_deconv <- quantiseq_deconv.df %>%
+  filter(Group %in% c("GDM","GDM Control"),
+         cell_type != "uncharacterized cell") %>%
+  group_by(Stage, cell_type, Group) %>%
+  mutate(p98 = quantile(Proportion, 0.98, na.rm = TRUE),
+         Proportion = pmin(Proportion, p98)) %>%
+  ungroup()
+
+gdm_deconv$Stage <- factor(gdm_deconv$Stage,
+                           levels = c("Birth","1/2 month","3/4 month","5/6 month"))
+gdm_deconv$Group <- factor(gdm_deconv$Group, levels = c("GDM Control","GDM"))
+
+# Boxplots (plain + with statistical comparisons auto-added)
+gdm_box1 <- plotthis::BoxPlot(
+  gdm_deconv,
+  x = "Stage",
+  y = "Proportion",
+  group_by = "Group",
+  facet_by = "cell_type",
+  palette = "Bold",
+  facet_scales = "free_y",
+  add_point = TRUE,
+  stack = TRUE,
+  add_bg = TRUE,
+  facet_ncol = 1
+)
+
+gdm_box2 <- plotthis::BoxPlot(
+  gdm_deconv,
+  x = "Stage",
+  y = "Proportion",
+  group_by = "Group",
+  facet_by = "cell_type",
+  palette = "Bold",
+  facet_scales = "free_y",
+  add_point = TRUE,
+  stack = TRUE,
+  add_bg = TRUE,
+  facet_ncol = 1,
+  bg_alpha = 0.1,
+  comparisons = TRUE
+)
+
+gdm_box_combined <- patchwork::wrap_plots(gdm_box1, gdm_box2, guides = "collect")
+
+ggsave(filename = glue::glue("{dout_rna}/BloodTranscriptome_DEG_TP/GDM_vs_GDMControl/GDM_vs_GDMControl_Deconvolution_boxplot_pvalue.pdf"),
+       width = 12, height = 10, plot = gdm_box_combined)
+ggsave(filename = glue::glue("{dout_rna}/BloodTranscriptome_DEG_TP/GDM_vs_GDMControl/GDM_vs_GDMControl_Deconvolution_boxplot_pvalue.png"),
+       width = 12, height = 10, plot = gdm_box_combined)
+
+gdm_box_combined
+
+```
+
+# Compositional (stacked) bar plot of average fractions
+
+```{r fig.height=6, fig.width=5}
+gdm_bar <- gdm_deconv %>%
+  group_by(Group, Stage, cell_type) %>%
+  summarise(Proportion = sum(Proportion), .groups = "drop") %>%
+  group_by(Group, Stage) %>%
+  mutate(Proportion = Proportion / sum(Proportion)) %>%
+  ungroup() %>%
+  mutate(Stage = factor(Stage, levels = rev(levels(gdm_deconv$Stage)))) %>%
+  ggplot(aes(Stage, Proportion, fill = cell_type)) +
+  geom_bar(stat = "identity", color = "black", size = 0.1) +
+  facet_wrap(~ Group, ncol = 1) +
+  coord_flip() +
+  theme_scp() +
+  ggsci::scale_fill_flatui() +
+  ylab("Fraction (%)") +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+        legend.position = "bottom") +
+  guides(fill = guide_legend(nrow = 5, byrow = TRUE))
+
+ ggsave(filename = glue::glue("{dout_rna}/BloodTranscriptome_DEG_TP/GDM_vs_GDMControl/GDM_vs_GDMControl_Deconvolution_average.pdf"),
+        width = 5, height = 6, plot = gdm_bar)
+ ggsave(filename = glue::glue("{dout_rna}/BloodTranscriptome_DEG_TP/GDM_vs_GDMControl/GDM_vs_GDMControl_Deconvolution_average.png"),
+        width = 5, height = 6, plot = gdm_bar)
+
+gdm_bar
+
+```
+
+# Per–cell type Wilcoxon tests across stages
+```{r fig.height=5, fig.width=15}
+gdm_stats <- split(gdm_deconv, gdm_deconv$cell_type) %>%
+  purrr::imap_dfr(function(df, ct) {
+    df %>%
+      group_by(Stage) %>%
+      wilcox_test(Proportion ~ Group) %>%
+      ungroup() %>%
+      mutate(cell_type = ct)
+  })
+
+# Add y position for annotation
+ypos <- gdm_deconv %>%
+  group_by(cell_type, Stage) %>%
+  summarise(y.position = max(Proportion, na.rm = TRUE) * 1.1, .groups = "drop")
+
+gdm_stats2 <- gdm_stats %>%
+  left_join(ypos, by = c("cell_type","Stage")) %>%
+  mutate(label = ifelse(p < 0.0001, "p<1e-4", paste0("p=", signif(p,3)))) %>%
+  filter(p < 0.05)
+
+# Facetted boxplot with brackets
+gdm_sig_plot <- gdm_deconv %>%
+  ggplot(aes(x = Stage, y = Proportion, fill = Group)) +
+  geom_boxplot(width = 0.8, outlier.size = 0.4, outlier.alpha = 0.5) +
+  facet_wrap(~ cell_type, scales = "free_y", ncol = 5) +
+  ylab("Proportion (%)") +
+  theme_scp() +
+  see::scale_fill_oi() +
+  theme(legend.position = "right",
+        axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5)) +
+  labs(fill = "Group") 
+
+if(nrow(gdm_stats2) > 0){
+  gdm_sig_plot = gdm_sig_plot + 
+    ggpubr::stat_pvalue_manual(
+    gdm_stats2,
+    label = "label",
+    tip.length = 0.01,
+    bracket.nudge.y = 0.02
+  )
+}
+  
+
+ggsave(filename = glue::glue("{dout_rna}/BloodTranscriptome_DEG_TP/GDM_vs_GDMControl/GDM_vs_GDMControl_Deconvolution_significance.pdf"),
+       width = 15, height = 5, plot = gdm_sig_plot)
+ggsave(filename = glue::glue("{dout_rna}/BloodTranscriptome_DEG_TP/GDM_vs_GDMControl/GDM_vs_GDMControl_Deconvolution_significance.png"),
+       width = 15, height = 5, plot = gdm_sig_plot)
+
+gdm_sig_plot
+
+```
+
+# Export stats
+out_xlsx <- glue::glue("{dout_rna}/GDM_vs_GDMControl_Deconvolution_stats.xlsx")
+writeExcelSheet(data = gdm_stats, sheetName = "Wilcox_All", outputFilePath = out_xlsx)
+writeExcelSheet(data = gdm_stats2, sheetName = "Wilcox_p<0.05", outputFilePath = out_xlsx)
+
+
+
+
+# Run differential gene expression analysis
+
+## Between time points
+
+Select term samples only
+
+```{r}
+BM_RNA_meta_term = subset(BM_RNA_meta2, Group == "Term")
+BM_RNA_Counts_term = BM_RNA_Counts[,BM_RNA_meta_term$SampleID]
+
+BM_RNA_meta_term$Stage = factor(BM_RNA_meta_term$Stage,levels = c("Birth","1/2 month","3/4 month","5/6 month") )
+BM_RNA_meta_term$TimePoint = factor(glue("T{as.numeric(BM_RNA_meta_term$Stage)-1}"))
+
+dge_term = DGEList(counts=BM_RNA_Counts_term, 
+                  group= BM_RNA_meta_term$TimePoint)
+
+dge_term <- calcNormFactors(dge_term, method="TMMwsp")
+
+BM_term_cpm = edgeR::cpm(dge_term,log = FALSE)
+
+keep <- rowSums(cpm(BM_term_cpm) >= 1) >= 3
+dge_term <- dge_term[keep, , keep.lib.sizes=TRUE]
+
+
+TS = factor(BM_RNA_meta_term$TimePoint)
+libSize = log1p(BM_RNA_meta_term$libSize)
+Batch = factor(BM_RNA_meta_term$Batch)
+
+BM_term_Design = model.matrix(~ 0 + TS + libSize )
+
+colnames(BM_term_Design) = gsub("^TS|^Mother","", colnames(BM_term_Design))
+
+
+BM_term_v <- voom(dge_term, BM_term_Design, plot = T)
+```
+
+```{r}
+voom_term_topVar = getTopMAD(BM_term_v$E,topgenes = 3000,log = FALSE)
+
+
+voom.term.pca = PCA(t(voom_term_topVar), graph = FALSE,ncp = 30)
+
+
+voom.term.pca = as.data.frame(voom.term.pca$svd$U)
+colnames(voom.term.pca) = glue("PC{1:ncol(voom.term.pca)}")
+voom.term.pca$TimePoint = BM_RNA_meta_term$TimePoint
+voom.term.pca$Stage = BM_RNA_meta_term$Stage
+
+
+plotthis::DimPlot(voom.term.pca,dims = c(1,2),
+                  group_by = "TimePoint",
+                  pt_size = 4,
+                  add_mark = TRUE, 
+                  mark_linetype = 2,
+                  mark_alpha = 0.05,
+                  mark_type = "ellipse",
+                  palette = "qPBI")
+```
+
+```{r}
+BM_term_fit = lmFit(BM_term_v, BM_term_Design)
+
+comparisons = tibble(
+  Target = c("T1","T2","T3"),
+  Control = c("T0","T0","T0")
+)
+
+deg_dout = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term/"
+fs::dir_create(deg_dout)
+
+DEG_term_res <- list()
+
+TimePointColor = plotthis::palette_this(BM_RNA_meta_term$TimePoint,palette = "qPBI")
+
+BM_RNA_meta_term$GROUP=  BM_RNA_meta_term$TimePoint
+BM_RNA_meta_term$ID = BM_RNA_meta_term$SampleID
+
+BM_RNA_meta_term = as.data.frame(BM_RNA_meta_term)
+rownames(BM_RNA_meta_term) = BM_RNA_meta_term$ID
+```
+
+
+```{r}
+for(i in 1:nrow(comparisons)){
+  grp1 = glue("{comparisons$Target[i]}")
+  grp2 = glue("{comparisons$Control[i]}")
+  
+  cmp = glue("{grp1}_vs_{grp2}")
+  cli::cli_h2(cmp)
+  
+  dout = glue("{deg_dout}/{cmp}")
+  fs::dir_create(dout)
+  
+  DEG_term_res[[cmp]] = limmaVoomDEG(expr_fit = BM_term_fit,
+                     voom_res = BM_term_v,
+                     cmp =  cmp,
+                     samplesInfo =  BM_RNA_meta_term, 
+                     annotation = annotation,
+                     dout = dout,
+                     cols = TimePointColor) 
+  
+  DEG_term_res[[cmp]]$Stats$Target_Group = comparisons$Target[i]
+  DEG_term_res[[cmp]]$Stats$Control_Group = comparisons$Control[i]
+  
+  #DEG_term_res[[cmp]]$Stats = cbind(TimePoint=rep(tp,2), DEG_term_res[[cmp]]$Stats)
+}
+
+```
+
+
+```{r}
+suppressPackageStartupMessages(require(ImpulseDE2))
+
+impulsede_meta = tibble(Sample =  BM_RNA_meta_term$SampleID, 
+                        Condition = "case",
+                        Time = as.numeric(BM_RNA_meta_term$TimePoint),
+                        Batch = BM_RNA_meta_term$Batch
+                        )
+
+mat =  BM_RNA_Counts[,BM_RNA_meta_term$SampleID]
+attr(mat, "class") <- "matrix"
+
+objectImpulseDE2 <- runImpulseDE2(
+  matCountData    = mat, 
+  dfAnnotation    = impulsede_meta,
+  boolCaseCtrl    = FALSE,
+  boolIdentifyTransients = FALSE,
+  scaNProc        = 8 )
+
+head(objectImpulseDE2$dfImpulseDE2Results %>% arrange(padj,-mean))
+```
+
+```{r}
+lsHeatmaps <- plotHeatmap(
+    objectImpulseDE2       = objectImpulseDE2,
+    strCondition           = "case",
+    boolIdentifyTransients = FALSE,
+    scaQThres              = 1e-4)
+
+draw(lsHeatmaps$complexHeatmapFit)
+```
+
+
+```{r}
+lsHeatmaps2 <- plotHeatmap(
+    objectImpulseDE2       = objectImpulseDE2,
+    strCondition           = "case",
+    boolIdentifyTransients = TRUE,
+    scaQThres              = 1e-4)
+```
+
+
+```{r fig.height=6, fig.width=4}
+km = kmeans(lsHeatmaps$complexHeatmapFit@matrix,4)
+mx = apply(lsHeatmaps$complexHeatmapFit@matrix,1,which.max)
+
+tbl = table(mx)
+
+lbl = mx
+
+for(cls in names(tbl)){
+  lbl[mx == cls] = glue("C{cls} (n={tbl[cls]})")
+}
+
+
+gns =  intersect(lsHeatmaps$lsvecGeneGroups$all, rownames(BM_term_v$E))
+
+
+## Get top genes within each categoty
+sigDynamicGenes = objectImpulseDE2$dfImpulseDE2Results[gns,]
+
+
+
+my_palette = BuenColors::jdb_palettes$solar_flare
+color_mapping <- colorRamp2(seq(-1.5, 1.5, length.out = length(my_palette)), my_palette)
+
+
+
+ht = ComplexHeatmap::Heatmap(lsHeatmaps$complexHeatmapFit@matrix,   #pheatmap:::scale_rows(BM_term_v$E[gns,]),
+                        show_column_names = F,
+                        show_row_names = F,
+                        show_row_dend = F,
+                        cluster_columns = F,
+                        cluster_rows = F,
+                        show_column_dend = F,
+                        cluster_row_slices = F,
+                        col = color_mapping,
+                        row_split = lbl, 
+                        row_title_rot = 0,
+                        border = T)
+
+term_dout = glue("{dout_rna}/Term")
+fs::dir_create(term_dout)
+pdf(file =  glue("{term_dout}/Term_DynamicGenes_avgExpression_heatmap.pdf"),width = 4,height = 6)
+draw(ht)
+dev.off()
+
+png(file = glue("{term_dout}/Term_DynamicGenes_avgExpression_heatmap.png"),width = 4,height = 6,res = 300,units = "in")
+draw(ht)
+dev.off()
+
+dynamic_genes_zscores = lsHeatmaps$complexHeatmapFit@matrix %>% as.data.frame()
+rownames(dynamic_genes_zscores) = lsHeatmaps$lsvecGeneGroups$all
+colnames(dynamic_genes_zscores) = glue("T{0:3}")
+
+dynamic_genes_zscores$Cluster = mx
+
+
+dynamic_genes_zscores = dynamic_genes_zscores %>% 
+  rownames_to_column(var = "Gene")
+
+writeExcelSheet(dynamic_genes_zscores,sheetName = "Term_dynamicgenes",
+                outputFilePath = glue("{term_dout}/Term_DynamicGenes_avgExpression_heatmap.xlsx"))
+
+draw(ht)
+```
+
+```{r}
+require(ComplexHeatmap)
+ht = ComplexHeatmap::Heatmap(pheatmap:::scale_rows(BM_term_v$E[gns,]),
+                        show_column_names = F,
+                        show_row_names = F,
+                        show_row_dend = F,
+                        cluster_columns = T,
+                        cluster_rows = T,
+                        cluster_column_slices = F,cluster_row_slices = F,
+                        show_column_dend = F,
+                        row_split = mx[match(gns,lsHeatmaps$lsvecGeneGroups$all)],
+                        column_split = BM_RNA_meta_term$TimePoint,
+                        border = T)
+
+
+o = ComplexHeatmap::column_order(ht) %>% unlist()
+
+smoothed_mat = apply(pheatmap:::scale_rows(BM_term_v$E[gns,o]), 1, smoothSignal) %>% t()
+grp = mx[match(gns,lsHeatmaps$lsvecGeneGroups$all)][o]
+
+ht2 = ComplexHeatmap::Heatmap(smoothed_mat,
+                        show_column_names = F,
+                        show_row_names = F,
+                        show_row_dend = F,
+                        cluster_columns = F,
+                        cluster_rows = T,
+                        cluster_column_slices = F,
+                        cluster_row_slices = F,
+                        show_column_dend = F,
+                        col = color_mapping,
+                        row_split = mx[match(gns,lsHeatmaps$lsvecGeneGroups$all)],
+                        column_split = BM_RNA_meta_term$TimePoint[o],
+                        border = T)
+
+draw(ht2)
+```
+
+## Run functional enrichment 
+
+
+```{r}
+Enrichment_analysis_term = SCP::RunEnrichment(geneID = lsHeatmaps$lsvecGeneGroups$all, 
+                                 geneID_groups = mx,
+                                    db = c("GO_BP","KEGG","Reactome"), 
+                                    species = "Homo_sapiens")
+```
+```{r}
+Enrichment_analysis_term$enrichment$Groups = as.numeric(Enrichment_analysis_term$enrichment$Groups) - 1
+Enrichment_analysis_term$enrichment$Groups = glue("T{Enrichment_analysis_term$enrichment$Groups}")
+
+table(Enrichment_analysis_term$enrichment$Groups)
+```
+
+
+```{r fig.height=15, fig.width=15}
+
+    
+for(db in c("GO_BP","KEGG","Reactome")){
+  
+    Enrichment_analysis_term$enrichment$p.adjust = Enrichment_analysis_term$enrichment$pvalue
+    Enrichment_analysis_term$enrichment$qvalue = Enrichment_analysis_term$enrichment$pvalue
+    
+    
+    
+    p = SCP::EnrichmentPlot(res = Enrichment_analysis_term, 
+                          db = db, 
+                          plot_type = "comparison",
+                          #enrichmap_mark = "hull",
+                          topTerm = 15,
+                          pvalueCutoff = 0.05,
+                          padjustCutoff = 0.05,
+                          enrichmap_show_keyword = TRUE, 
+                          character_width = 100,
+                          compare_only_sig = T,
+                          enrichmap_expand = c(0.5, 0.5),
+                          aspect.ratio = 2,
+                          ncol = 1) +
+    ggtitle("Term Dynamic genes enrichment") +
+    theme(plot.title = element_text(hjust = 0.5))
+  
+    
+    png(file = glue("{term_dout}/Term_DynamicGenes_avgExpression_heatmap.png"),width = 4,height = 6,res = 300,units = "in")
+    
+    ggsave(filename = glue("{term_dout}/{db}_enrichment.pdf"),width =15,height = 15 )
+    ggsave(filename = glue("{term_dout}/{db}_enrichment.png"),width =15,height = 15 )
+    
+    enrich_res = subset(Enrichment_analysis_term$enrichment, Database == db)
+    
+    enrich_res$pvalue = NULL
+    enrich_res$qvalue = NULL
+    
+    writeExcelSheet(data = enrich_res, outputFilePath = glue("{term_dout}/{db}_enrichment.xlsx"),sheetName = cmp)
+    
+    print(p)  
+  }
+```
+
+```{r fig.height=11, fig.width=11}
+Reactome_pthy = readxl::read_xlsx("../data/BM_RNAseq_v2/Term/Reactome_enrichment_selected.xlsx")
+
+Enrichment_analysis_term2 = Enrichment_analysis_term
+
+Enrichment_analysis_term2$enrichment = subset(Enrichment_analysis_term2$enrichment, ID %in% Reactome_pthy$ID)
+
+term_dout = glue("{dout_rna}/Term")
+for(db in c("Reactome")){
+
+    p = SCP::EnrichmentPlot(res = Enrichment_analysis_term2, 
+                          db = db, 
+                          plot_type = "comparison",
+                          #enrichmap_mark = "hull",
+                          topTerm = 15,
+                          pvalueCutoff = 0.05,
+                          padjustCutoff = 0.05,
+                          enrichmap_show_keyword = TRUE, 
+                          character_width = 100,
+                          compare_only_sig = T,
+                          enrichmap_expand = c(0.5, 0.5),
+                          aspect.ratio = 2.5,
+                          palette = "Reds",
+                          ncol = 1) +
+    ggtitle("Term Dynamic genes enrichment") +
+    theme(plot.title = element_text(hjust = 0.5))
+  
+    
+    ggsave(filename = glue("{term_dout}/{db}_enrichment_selected.pdf"),width =11,height = 11,plot = p)
+    ggsave(filename = glue("{term_dout}/{db}_enrichment_selected.png"),width =11,height = 11,plot = p)
+    
+    print(p)  
+  }
+```
+
+
+
+
+
+```{r}
+BM_term_fit = lmFit(BM_term_v, BM_term_Design)
+
+comparisons = tibble(
+  Target = c("T1","T2","T3"),
+  Control = c("T0","T0","T0")
+)
+
+deg_dout = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term/"
+fs::dir_create(deg_dout)
+
+DEG_term_res <- list()
+
+TimePointColor = plotthis::palette_this(BM_RNA_meta_term$TimePoint,palette = "qPBI")
+
+BM_RNA_meta_term$GROUP=  BM_RNA_meta_term$TimePoint
+BM_RNA_meta_term$ID = BM_RNA_meta_term$SampleID
+
+BM_RNA_meta_term = as.data.frame(BM_RNA_meta_term)
+rownames(BM_RNA_meta_term) = BM_RNA_meta_term$ID
+
+for(i in 1:nrow(comparisons)){
+  grp1 = glue("{comparisons$Target[i]}")
+  grp2 = glue("{comparisons$Control[i]}")
+  
+  cmp = glue("{grp1}_vs_{grp2}")
+  cli::cli_h2(cmp)
+  
+  dout = glue("{deg_dout}/{cmp}")
+  fs::dir_create(dout)
+  
+  ## Re-calculate voom
+  BM_RNA_meta_term_tp = subset(BM_RNA_meta_term, TimePoint %in% c(grp1, grp2))
+  BM_RNA_Counts_term_tp = BM_RNA_Counts_term[, BM_RNA_meta_term_tp$SampleID]
+  
+  dge_tp = DGEList(counts=BM_RNA_Counts_term_tp, 
+                  group= BM_RNA_meta_term_tp$TimePoint)
+  
+  dge_tp <- calcNormFactors(dge_tp, method="TMMwsp")
+
+  BM_tp_cpm = edgeR::cpm(dge_tp,log = FALSE)
+  
+  keep <- rowSums(cpm(BM_tp_cpm) >= 1) >= 3
+  dge_tp <- dge_tp[keep, , keep.lib.sizes=TRUE]
+  
+  TS = factor(BM_RNA_meta_term_tp$TimePoint)
+  libSize = log1p(BM_RNA_meta_term_tp$libSize)
+  Batch = factor(BM_RNA_meta_term_tp$Batch)
+  
+  BM_tp_Design = model.matrix(~ 0 + TS + libSize )
+  
+  colnames(BM_tp_Design) = gsub("^TS|^Mother","", colnames(BM_tp_Design))
+  BM_tp_v <- voom(dge_tp, BM_tp_Design, plot = T)
+  BM_tp_fit = lmFit(BM_tp_v, BM_tp_Design)
+  
+  
+  DEG_term_res[[cmp]] = limmaVoomDEG(expr_fit = BM_term_fit,
+                     voom_res = BM_term_v,
+                     cmp =  cmp,
+                     samplesInfo =  BM_RNA_meta_term, 
+                     annotation = annotation,
+                     dout = dout,
+                     cols = TimePointColor) 
+  
+  DEG_term_res[[cmp]]$Stats$Target_Group = comparisons$Target[i]
+  DEG_term_res[[cmp]]$Stats$Control_Group = comparisons$Control[i]
+  
+  #DEG_term_res[[cmp]]$Stats = cbind(TimePoint=rep(tp,2), DEG_term_res[[cmp]]$Stats)
+}
+
+```
+
+
+## Combine stats 
+
+```{r DEGStats_AllSamples}
+AllStats <- tibble()
+
+for(cmp in names(DEG_term_res)){
+    AllStats = rbind(AllStats, DEG_term_res[[cmp]]$Stats)
+}
+
+
+AllStats$Comparison = glue("{AllStats$Target_Group}_vs_{AllStats$Control_Group}")
+
+AllStats
+```
+
+
+## Plot DEG stats 
+
+```{r fig.height=5, fig.width=4}
+fc2_stats = AllStats %>% 
+    as_tibble() %>%
+    mutate(Down = -Down) %>%
+    filter(stringr::str_detect(Criteria, pattern = "FDR")) %>%
+    filter(stringr::str_detect(Criteria, pattern = "2")) %>%
+    dplyr::select(Target_Group , Comparison, Up, Down)  %>%
+  pivot_longer(where(is.numeric),names_to = "Direction", values_to = "nDEG") %>%
+  dplyr::mutate(nDEG = abs(nDEG))
+
+
+fc2_stats$Direction = factor(fc2_stats$Direction, levels = c("Up","Down"))
+
+ p = plotthis::BarPlot(fc2_stats, x="Comparison", y='nDEG',group_by = "Direction", position = "stack",x_text_angle = 45, palette = "Set1",aspect.ratio = 1.5)
+  
+   # Add per-segment counts (center of each stack segment)
+  p <- p +
+    ggplot2::geom_text(
+      data = fc2_stats,
+      ggplot2::aes(x = Comparison, y = nDEG, label = nDEG, group = Direction),
+      position = ggplot2::position_stack(vjust = 0.5),
+      size = 5,
+      color = "white",
+      na.rm = TRUE
+    ) +
+    ggtitle(label = "") +
+    theme(plot.title = element_text(hjust = 0.5,size = 11)) +
+    ylim(0,2200)
+
+  print(p)
+  
+
+
+ggsave(filename = glue("{deg_dout}/Term_TimeCourse_DEG_stats.pdf"),width = 5,height = 4,plot = p)
+ggsave(filename = glue("{deg_dout}/Term_TimeCourse_DEG_stats.png"),width = 5,height = 4,plot = p)
+
+  
+```
+
+
+## Check overlap with selected pathways
+
+```{r}
+term_res_sigDEG = list()
+
+for(cmp in names(DEG_term_res)){
+    term_res_sigDEG[[cmp]] = subset(DEG_term_res[[cmp]]$DE, abs(log2FC) >=1 & FDR < 0.05)
+}
+sapply(term_res_sigDEG, nrow)
+```
+
+
+
+```{r}
+Reactome_pthy = readxl::read_xlsx("../data/BM_RNAseq_v2/Term/Reactome_enrichment_selected.xlsx")
+
+Reactome_pthy_genes = strsplit(Reactome_pthy$geneID,split = "/") %>%
+  unlist() %>%
+  unique()
+
+Reactome_pthy_genes_reg = matrix("",nrow = length(Reactome_pthy_genes), ncol = length(DEG_term_res)+2 )
+rownames(Reactome_pthy_genes_reg) = Reactome_pthy_genes
+colnames(Reactome_pthy_genes_reg) = c(names(DEG_term_res),"Score","Pathways")
+
+for(gene in Reactome_pthy_genes){
+  
+  scores = c()
+  for(cmp in names(term_res_sigDEG)){
+    change_dir = "no_sig_change"
+    if(gene %in% term_res_sigDEG[[cmp]]$geneSymbol){
+      pos = match(gene, term_res_sigDEG[[cmp]]$geneSymbol)
+      change_dir = ifelse(sign(term_res_sigDEG[[cmp]]$log2FC[pos]) < 0, "Up","Down")
+    }
+    
+    Reactome_pthy_genes_reg[gene,cmp] =  change_dir
+    
+    pos2 = match(gene, DEG_term_res[[cmp]]$DE$geneSymbol)
+    score = -DEG_term_res[[cmp]]$DE$log2FC[pos2] * -log10(DEG_term_res[[cmp]]$DE$FDR[pos2])
+    scores = c(scores, score)
+  }
+  Reactome_pthy_genes_reg[gene,"Score"] =  mean(scores)
+  
+  ptws =Reactome_pthy$Description[grep(gene, Reactome_pthy$geneID)]
+  
+  ptws = glue_collapse(ptws,sep = " ; ")
+  
+  Reactome_pthy_genes_reg[gene,"Pathways"] = ptws
+  
+   grps =Reactome_pthy$Groups[grep(gene, Reactome_pthy$geneID)] %>% unique()
+  
+  #Reactome_pthy_genes_reg[gene,"Group"] = glue_collapse(grps,sep = " ; ")
+}
+
+
+rs = rowSums(Reactome_pthy_genes_reg == "no_sig_change")
+
+Reactome_pthy_genes_reg = as.data.frame(Reactome_pthy_genes_reg)
+
+Reactome_pthy_genes_reg_tokeep = Reactome_pthy_genes_reg[rs < 3,]
+
+Reactome_pthy_genes_reg_tokeep$Score = as.numeric(Reactome_pthy_genes_reg_tokeep$Score)
+
+Reactome_pthy_genes_reg_tokeep = Reactome_pthy_genes_reg_tokeep %>% 
+  rownames_to_column(var = "Gene")
+
+
+
+
+Reactome_pthy_genes_reg_tokeep = Reactome_pthy_genes_reg_tokeep %>%
+  group_by(Pathways) %>%
+  arrange(-Score)
+
+writeExcelSheet(Reactome_pthy_genes_reg_tokeep, outputFilePath = "../data/BM_RNAseq_v2/Term/Reactome_enrichment_selectedPathwaysGenes.xlsx",sheetName = "PathwayGenes")
+```
+
+
+# Replot volcano plots to show only the selected genes 
+
+```{r}
+term_selected_genes = readxl::read_xlsx("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term_v1/Reactome_enrichment_selectedPathwaysGenes 1.xlsx")
+term_selected_genes
+```
+
+
+
+```{r fig.height=6, fig.width=15}
+require(ggrastr)
+qvalthreshold = 0.05
+fcthrehold=2
+dirCols = c("grey80","red3","royalblue")
+names(dirCols) =  c("nonSig","Up","Down")
+
+volcano_plts = list()
+for(cmp in names(DEG_term_res)){
+  
+  deRes = DEG_term_res[[cmp]]$DE
+  deRes$log2FC = -deRes$log2FC
+  
+  deRes$Regulation <- 'nonSig'
+  
+  
+  UpReg = subset(deRes, log2FC >=  log2(fcthrehold) & FDR < qvalthreshold)
+  DownReg = subset(deRes, log2FC <= -log2(fcthrehold) & FDR < qvalthreshold)
+  
+  
+  deRes$Regulation[deRes$geneSymbol %in% UpReg$geneSymbol] = "Up"
+  deRes$Regulation[deRes$geneSymbol %in% DownReg$geneSymbol] = "Down"
+  
+  tohighlight = subset(deRes, geneSymbol %in% term_selected_genes$Gene)
+  
+  deRes$neglog10FDR <- -log10(pmax(deRes$FDR, .Machine$double.eps))
+  y_cut <- -log10(qvalthreshold)
+  y_max    <- max(deRes$neglog10FDR, y_cut, na.rm = TRUE)
+  y_breaks <- sort(unique(c(pretty(c(0, y_max), n = 5))))
+  label_right <- as.expression(bquote(-log[10](.(qvalthreshold))))
+  
+  cmp2 = strsplit(cmp,split = "_vs_") %>% unlist()
+  
+  
+  p <-   ggplot(deRes, aes(x=log2FC, y=-log10(FDR), color=Regulation, fill=Regulation, label = geneSymbol)) +
+    rasterise(geom_point( alpha = 0.5,size=2),dpi = 300) +
+    geom_point(data = tohighlight,fill="black", color='black', size=2.5, stroke=0.75,shape=21) +
+    scale_color_manual(values = dirCols) +
+    scale_fill_manual(values = dirCols) +
+    geom_vline(xintercept = c(-1,1) * log2(fcthrehold),linetype='dashed') +
+    geom_hline(yintercept = -log10(qvalthreshold), linetype='dashed') +
+    geom_text_repel(data = tohighlight, color='black',size=4.5)+
+    scale_y_continuous(
+      #breaks = y_breaks,
+      #labels = y_breaks,
+      expand = expansion(mult = c(0.02, 0.08)),
+      sec.axis = dup_axis(
+        name = NULL,
+        breaks = y_cut,
+        labels = label_right
+      )
+    ) +
+    theme_scp() +
+    labs(x = expression(-log[2](FDR)), y = expression(-log[10](FDR))) +
+    ggtitle(glue_collapse(rev(cmp2),sep = " vs ")) +
+    theme(legend.position = "none",
+          plot.title = element_text(hjust = 0.5),
+          plot.subtitle = element_text(hjust = 0.5),
+          axis.text = element_text(color = "black")
+    )
+  
+  volcano_plts[[cmp]] = p
+  
+  ttl = glue_collapse(rev(cmp2),sep = "_vs_")
+  
+  ggsave(filename = glue("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term/{cmp}/{ttl}_Volcano.pdf"), width = 5,height = 6,plot = p)
+  ggsave(filename = glue("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term/{cmp}/{ttl}_Volcano.png"), width = 5,height = 6,plot = p)
+}
+
+p3= patchwork::wrap_plots(volcano_plts)
+
+ggsave(filename = glue("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term/Combined_Volcano.pdf"), width = 5*3,height = 6,plot = p3)
+
+print(p3)
+```
+
+
+## Run GSEA
+
+```{r}
+suppressPackageStartupMessages(require(clusterProfiler))
+suppressPackageStartupMessages(require(enrichplot))
+
+GMTs <- list(
+  #KEGG = read.gmt("~/Data/Human/msigdb_v2023.1.Hs_GMTs/c2.cp.kegg.v2023.1.Hs.symbols.gmt"),
+  reactome = read.gmt("~/Data/Human/msigdb_v2023.1.Hs_GMTs/c2.cp.reactome.v2023.1.Hs.symbols.gmt")
+  #GOBP = read.gmt("~/Data/Human/msigdb_v2023.1.Hs_GMTs/c5.go.bp.v2023.1.Hs.symbols.gmt")#,
+  #immunesigdb = read.gmt("~/Data/Human/msigdb_v2023.1.Hs_GMTs/c7.immunesigdb.v2023.1.Hs.symbols.gmt")
+  
+)
+
+dbinfo <- ListDB(species = "Homo_sapiens", db = "Reactome")
+
+pathname <- dbinfo[order(dbinfo[["timestamp"]], decreasing = TRUE)[1], "file"]
+
+header <- R.cache::readCacheHeader(pathname)
+cached_version <- strsplit(header[["comment"]], "\\|")[[1]][1]
+message("Loading cached db: ", "Reactome", " version:", cached_version, " created:", header[["timestamp"]])
+
+db_loaded <- R.cache::loadCache(pathname = pathname)
+
+
+tmp = dplyr::left_join(db_loaded$TERM2NAME,db_loaded$TERM2GENE) %>%
+  dplyr::select(Name,symbol)
+colnames(tmp) = c("term","gene")
+
+GMTs$reactome = tmp
+head(GMTs$reactome)
+```
+
+
+```{r}
+GSEA_enrichments <- list()
+
+for(db in names(GMTs)){
+  message(glue("#################### {db} ####################"))
+  GSEA_enrichments[[db]] = list()
+  
+  for(cmp in names(DEG_term_res)){
+      message(cmp)
+      geneList = -DEG_term_res[[cmp]]$DE$log2FC * -log10(DEG_term_res[[cmp]]$DE$P.Value)
+      names(geneList) = DEG_term_res[[cmp]]$DE$geneSymbol
+      geneList = sort(geneList,decreasing = TRUE) 
+      geneList = geneList[geneList!= 0]
+      
+      logger::log_info("Started GSEA analysis ....")
+      enrich_res <- GSEA(
+        geneList = geneList,
+        minGSSize = 5,
+        maxGSSize = 500,
+        nPermSimple = 1e5, 
+        #eps = 0,
+        pAdjustMethod = "BH",
+        pvalueCutoff = Inf,
+        TERM2GENE = GMTs[[db]],
+        by = "fgsea",
+        verbose = FALSE
+      )
+      GSEA_enrichments[[db]][[cmp]] = enrich_res  
+      logger::log_info("DONE")
+  }
+}
+```
+
+
+
+```{r}
+readr::write_rds(GSEA_enrichments, file =  glue("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term/GSEA_enrichments.rds"))
+```
+
+
+```{r fig.height=6, fig.width=12}
+
+
+terms_toplot = unique(Reactome_pthy$Description)
+
+gsea_dout = glue("../data/BM_RNAseq_v2/Term/GSEA")
+fs::dir_create(gsea_dout)
+
+for(term in terms_toplot){
+  term_plts = list()
+  
+  message(term)
+  for(cmp in names(GSEA_enrichments$reactome)){
+    if(! term %in% rownames(GSEA_enrichments$reactome[[cmp]]@result)){
+      next
+    }
+    cmp2 = strsplit(cmp,split = "_vs_") %>% unlist()
+    
+    term_plts[[cmp]] = GSEAPlot.lines(res_enrich = GSEA_enrichments$reactome[[cmp]],
+                     geneSetID = c(term),
+                     pvalueCutoff = 0.2,
+                     padjustCutoff = NULL,
+                     palette = "RdBu", 
+                     nesCutoff = 1) +
+    ggtitle(glue_collapse(rev(cmp2),sep = " vs ")) +
+      theme(plot.title = element_text(hjust = 0.5,size = 20,face = "bold",vjust = 1))
+  }
+  
+  
+  p3 = patchwork::wrap_plots(term_plts)
+  
+  ggsave(plot = p3,filename = glue("{gsea_dout}/{term}_GSEA.pdf"),width = 12,height = 6)
+  ggsave(plot = p3,filename = glue("{gsea_dout}/{term}_GSEA.png"),width = 12,height = 6)
+  
+  print(p3)
+}
+
+```
+
+
+
+## Find Dynamic pathways
+```{r fig.height=9, fig.width=7}
+res_sub <- GSEA_enrichments$reactome %>%
+    imap(.f = function(enrichment, cmp){
+      df = enrichment@result
+      df$Comparison = cmp
+      df$nCore = sapply(strsplit(df$core_enrichment,split="/"),length)
+      df$Score = df$NES * -log10(df$pvalue)
+      
+      df = df %>%
+        subset(pvalue < 0.05 & abs(NES)>=1) 
+      return(df)
+    }) %>%
+    do.call(what="rbind") 
+
+NES_mat = res_sub  %>%
+  dplyr::select(ID,NES,Comparison) %>%
+  pivot_wider(id_cols = ID,values_from = NES,names_from = Comparison,values_fill = 0) %>%
+  mutate(ID = gsub("REACTOME_","",ID)) %>%
+  column_to_rownames("ID") %>%
+  data.matrix()
+
+
+
+stop_words <- c("and","or","of","the","to","by","in","on","for","with","via","from","at",
+                "activation", "activated","pathway","signaling","regulation","dependent",
+                "INTO","GENE","GENES","INVOLVED","processing","cell","POSITIVE","response","process","negative",
+                "transport","GG","NER","CONTAINING","RECOGNITION","TC","ALPHA","DNA","complex","LINKED","LONG",
+                "class","BETA","type","second","modification","receptor","CONE","Downregulation",
+                "cascade","replication","synthesis","transcription","ASSEMBLY","eNTRY","HOST",
+                "independent","events","formation","MEDIATED","ACTIVITY","ASSOCIATED","THROUGH") %>%
+  toupper()
+
+
+NES_mat_pos = NES_mat[rowMeans(NES_mat)>0,]
+NES_mat_neg = NES_mat[rowMeans(NES_mat)<0,]
+```
+
+
+```{r}
+
+cls_pos = apply(NES_mat_pos,1, function(x) {
+  pos = which(x!=0)
+  glue_collapse(pos,sep = "_")
+})
+
+
+cls_neg = apply(NES_mat_neg,1, function(x) {
+  pos = which(x!=0)
+  glue_collapse(pos,sep = "_")
+})
+```
+
+
+```{r fig.height=3.5, fig.width=6}
+anno_pos = split(as.data.frame(NES_mat_pos), cls_pos) %>%
+  imap(.f = function(mt,clus){
+    rn = gsub(" ","",rownames(mt))
+    rn = gsub("_"," ",rownames(mt))
+    txt = strsplit(rn,split = " ") %>% unlist() %>% toupper()
+    
+    txt = txt[!txt %in% stop_words]
+    txt = txt[!txt %in% as.character(1:100)]
+    txt = txt[!txt %in% LETTERS] 
+    tbl = sort(table(txt),decreasing = T)
+    head(names(tbl),10)
+  })
+
+color_mapping <- colorRamp2(seq(-1.5, 1.5, length.out = 11), ggsci::pal_gsea()(11))
+
+ht_pos = ComplexHeatmap::Heatmap(NES_mat_pos,
+                        col = color_mapping,
+                        cluster_columns = F,
+                        show_row_names = F,
+                        split = cls_pos,
+                        cluster_row_slices = F,
+                        show_column_dend = F,
+                        show_row_dend = F,
+                        border = T,
+                        name = "NES",
+                        right_annotation = rowAnnotation(
+                            textbox = anno_textbox(
+                                cls_pos, 
+                                anno_pos, 
+                                word_wrap = TRUE, 
+                                gp = gpar(fontsize = 10),
+                                add_new_line = FALSE)
+                        )
+            )
+
+pdf("../data/BloodTranscriptome_DEG_Term/Postive_Reactome_pathways.pdf",width = 6,height = 3.5)
+draw(ht_pos)
+dev.off()
+
+ht_pos
+```
+
+
+
+```{r fig.height=4.5, fig.width=6}
+anno_neg = split(as.data.frame(NES_mat_neg), cls_neg) %>%
+  imap(.f = function(mt,clus){
+    rn = gsub(" ","",rownames(mt))
+    rn = gsub("_"," ",rownames(mt))
+    txt = strsplit(rn,split = " ") %>% unlist() %>% toupper()
+    
+    txt = txt[!txt %in% stop_words]
+    txt = txt[!txt %in% as.character(1:100)]
+    txt = txt[!txt %in% LETTERS] 
+    tbl = sort(table(txt),decreasing = T)
+    head(names(tbl),10)
+  })
+
+ht_neg = ComplexHeatmap::Heatmap(NES_mat_neg,
+                        col = color_mapping,
+                        cluster_columns = F,
+                        show_row_names = F,
+                        split = cls_neg,
+                        cluster_row_slices = F,
+                        show_column_dend = F,
+                        show_row_dend = F,
+                        border = T,
+                        name = "NES",
+                        right_annotation = rowAnnotation(
+                            textbox = anno_textbox(
+                                cls_neg, 
+                                anno_neg, 
+                                word_wrap = TRUE, 
+                                gp = gpar(fontsize = 10),
+                                add_new_line = FALSE)
+                        )
+                        )
+
+pdf("../data/BloodTranscriptome_DEG_Term/Negative_Reactome_pathways.pdf",width = 6,height = 4.2)
+draw(ht_neg)
+dev.off()
+
+ht_neg
+```
+
+
+
+
+
+```{r fig.height=10, fig.width=12}
+
+# cmp_gsea <- list()
+# gsea_res = list()
+# for(cmp in names(KEGG_enrichments)){
+#     gsea_res[[cmp]] = KEGG_enrichments[[cmp]]
+# }  
+
+p = my.GSEAPlot(gseaResList = GSEA_enrichments$GOBP,
+                pvalueCutoff = 0.05,
+                padjustCutoff = NULL,
+                palette = "RdBu", 
+                nesCutoff = 1,
+                pt.size = "nCore",
+                keys.to.filter = c("CANCER","ALZHEIMERS","HUNTINGTONS","HIV","PHASE","MATRIX","CYCLE","G2_M","DISEASE"),
+                prefix = "GOBP_",
+                topTerm = 20) + 
+  ggtitle(label = "",subtitle = "REACTOME Pathways enrichment")
+
+#ggsave(filename = glue("{deg_dout}/REACTOME/TopEnriched_REACTOME_Pathways.pdf"),width = 12,height = 10,plot = p)
+#ggsave(filename = glue("{deg_dout}/REACTOME/TopEnriched_REACTOME_Pathways.png"),width = 12,height = 10,plot = p)
+
+print(p)
+```
+
+
+
+## Try geseca
+
+
+
+## Run phenotypic groups agains controls DE analysis
+
+
+
+```{r}
+
+dge_tp = DGEList(counts=BM_RNA_Counts[,BM_RNA_meta2$SampleID], 
+                  group= BM_RNA_meta2$Group)
+
+dge_tp <- calcNormFactors(dge_tp, method="TMMwsp")
+GeneExpression_cpm <- cpm(dge_tp)
+
+keep <- rowSums(cpm(dge_tp) >= 1) >= 3
+dge_tp <- dge_tp[keep, , keep.lib.sizes=FALSE]
+
+dge_tp <- calcNormFactors(dge_tp,method="TMMwsp")
+
+
+
+SamplesInfo = BM_RNA_meta2
+colnames(SamplesInfo) = gsub("SampleID","ID", colnames(SamplesInfo))
+
+SamplesInfo$Stage = factor(SamplesInfo$Stage,levels = c("Birth","1/2 month","3/4 month","5/6 month") )
+SamplesInfo$TimePoint = factor(glue("T{as.numeric(SamplesInfo$Stage)-1}"))
+
+SamplesInfo$GROUP = glue("{SamplesInfo$TimePoint}_{SamplesInfo$Group}")
+SamplesInfo$GROUP = gsub("\\s+","",SamplesInfo$GROUP)
+
+SamplesInfo = as.data.frame(SamplesInfo)
+rownames(SamplesInfo) = SamplesInfo$ID
+
+
+
+groups = SamplesInfo$GROUP
+Mother = gsub("-Blood-.*","", SamplesInfo$ID) %>% factor()
+
+TS = factor(groups)
+libSize = log1p(SamplesInfo$libSize)
+
+TimePoint = factor(SamplesInfo$TimePoint,levels = glue("T{c(0:3)}"))
+GROUP = factor(groups)
+
+BM_Design_tp = model.matrix(~ 0 + TS + libSize )
+
+colnames(BM_Design_tp) = gsub("^TS","", colnames(BM_Design_tp))
+
+BM_tp_v <- voom(dge_tp, BM_Design_tp, plot = F)
+
+BM_tp_fit <- lmFit(BM_tp_v, BM_Design_tp)
+```
+
+```{r}
+
+
+comparisons = tibble(
+  Target = c("Preterm","GDM"),
+  Control = c("Term","GDMControl")
+)
+
+comparisons = tibble(
+  Target = c("Preterm"),
+  Control = c("Term")
+)
+  
+deg_dout = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP_v2/"
+fs::dir_create(deg_dout)
+
+```
+
+```{r DEGAllSamples, eval=TRUE}
+
+grpColors = c("GDM"="#8C510A",
+              "GDMControl"="#BD0026",
+              "Preterm"="#253494", 
+              "Term"="#006837")
+
+DEG_res_byTP <- list()
+for(tp in sort(unique(SamplesInfo$TimePoint))){
+  
+  cli::cli_h1(tp)
+  
+  
+  
+  DEG_res_byTP[[tp]] = list()
+  
+  for(i in 1:nrow(comparisons)){
+    grp1 = glue("{tp}_{comparisons$Target[i]}")
+    grp2 = glue("{tp}_{comparisons$Control[i]}")
+    
+    cmp = glue("{grp1}_vs_{grp2}")
+    cli::cli_h2(cmp)
+    
+    dout = file.path(deg_dout, tp,cmp)
+    fs::dir_create(dout)
+    dout = normalizePath(dout)
+  
+  
+    ## Re-calculate voom
+    BM_RNA_meta_tp = subset(SamplesInfo, GROUP %in% c(grp1, grp2))
+    BM_RNA_Counts_tp = BM_RNA_Counts[, rownames(BM_RNA_meta_tp)]
+    
+    dge_tp = DGEList(counts=BM_RNA_Counts_tp, 
+                    group= BM_RNA_meta_tp$GROUP)
+    
+    dge_tp <- calcNormFactors(dge_tp, method="TMMwsp")
+  
+    BM_tp_cpm = edgeR::cpm(dge_tp,log = FALSE)
+    
+    keep <- rowSums(cpm(BM_tp_cpm) >= 1) >= 3
+    dge_tp <- dge_tp[keep, , keep.lib.sizes=TRUE]
+    
+    TS = factor(BM_RNA_meta_tp$GROUP)
+    libSize = log1p(BM_RNA_meta_tp$libSize)
+    Batch = factor(BM_RNA_meta_tp$Batch)
+    
+    BM_tp_Design = model.matrix(~ 0 + TS  )
+    
+    colnames(BM_tp_Design) = gsub("^TS|^Mother","", colnames(BM_tp_Design))
+    BM_tp_v <- voom(dge_tp, BM_tp_Design, plot = T)
+    BM_tp_fit = lmFit(BM_tp_v, BM_tp_Design)
+  
+    
+    DEG_res_byTP[[tp]][[cmp]] = limmaVoomDEG(expr_fit = BM_tp_fit,
+                       voom_res = BM_tp_v,
+                       cmp =  cmp,
+                       samplesInfo =  SamplesInfo, 
+                       annotation = annotation,
+                       dout = dout,
+                       cols = grpColors) 
+    
+    DEG_res_byTP[[tp]][[cmp]]$Stats$Target_Group = comparisons$Target[i]
+    DEG_res_byTP[[tp]][[cmp]]$Stats$Control_Group = comparisons$Control[i]
+    
+    DEG_res_byTP[[tp]][[cmp]]$Stats = cbind(TimePoint=rep(tp,2), DEG_res_byTP[[tp]][[cmp]]$Stats)
+  }
+  
+}
+  
+```
+## Plot the number of DEG
+
+```{r DEGStats_AllSamples_2}
+tp_AllStats <- tibble()
+
+for(tp in names(DEG_res_byTP)){
+  
+  for(cmp in names(DEG_res_byTP[[tp]])){
+    tp_AllStats = rbind(tp_AllStats, DEG_res_byTP[[tp]][[cmp]]$Stats)
+    }
+}
+
+
+tp_AllStats$Comparison = glue("{tp_AllStats$Target_Group}_vs_{tp_AllStats$Control_Group}")
+tp_AllStats
+```
+
+```{r}
+tp_AllStats_lst = split(tp_AllStats, tp_AllStats$Comparison)
+
+
+for(cmp in names(tp_AllStats_lst)){
+  
+  fc2_stats = tp_AllStats_lst[[cmp]] %>% 
+    as_tibble() %>%
+    mutate(Down = -Down) %>%
+    filter(stringr::str_detect(Criteria, pattern = "FDR")) %>%
+    filter(stringr::str_detect(Criteria, pattern = "2")) %>%
+    dplyr::select(TimePoint ,Target_Group , Comparison, Up, Down)  %>%
+  pivot_longer(where(is.numeric),names_to = "Direction", values_to = "nDEG") %>%
+  dplyr::mutate(nDEG = abs(nDEG))
+  
+  
+  fc2_stats$Direction = factor(fc2_stats$Direction, levels = c("Up","Down"))
+
+ p = plotthis::BarPlot(fc2_stats, x="TimePoint", y='nDEG',group_by = "Direction", position = "stack",x_text_angle = 45, palette = "Set1",aspect.ratio = 1.5)
+  
+   # Add per-segment counts (center of each stack segment)
+  p <- p +
+    ggplot2::geom_text(
+      data = fc2_stats,
+      ggplot2::aes(x = TimePoint, y = nDEG, label = nDEG, group = Direction),
+      position = ggplot2::position_stack(vjust = 0.5),
+      size = 5,
+      color = "white",
+      na.rm = TRUE
+    ) +
+    ggtitle(label = cmp) +
+    theme(plot.title = element_text(hjust = 0.5,size = 11)) +
+    scale_y_sqrt()
+
+  print(p)
+  
+  ggsave(filename = glue("{deg_dout}/Term_TimeCourse_DEG_stats.pdf"),width = 5,height = 4,plot = p)
+  ggsave(filename = glue("{deg_dout}/Term_TimeCourse_DEG_stats.png"),width = 5,height = 4,plot = p)
+
+}
+```
+
+## Replot volcano plots (term vs preterm)
+
+
+```{r}
+term_vs_term_selected_genes = c(#up
+                                "BAX","CDKN2A","FASLG","PDIA3","BTK","HMOX1","PIK3R2",
+                                "STEAP3","AKT2","AKT1S1","ACP5",
+                                #Down
+                                "LCN2","SIGLEC8","IFITM1","NRG1","DLG4","HOMER3",
+                                "LPAR2","SLC4A2","CHIT1","B4GALT2","VIPR1","WNT10B",
+                                "SLC4A2","DGAT1"
+                                )
+```
+
+
+```{r}
+DEG_res_byTP
+```
+
+
+```{r fig.height=6, fig.width=15}
+require(ggrastr)
+qvalthreshold = 0.05
+fcthrehold=2
+dirCols = c("grey80","red3","royalblue")
+names(dirCols) =  c("nonSig","Up","Down")
+
+volcano_plts_tp = list()
+for(tp in names(DEG_res_byTP)){
+  
+  for(cmp in names(DEG_res_byTP[[tp]])){
+  
+  deRes = DEG_res_byTP[[tp]][[cmp]]$DE
+  deRes$log2FC = deRes$log2FC
+  
+  deRes$Regulation <- 'nonSig'
+  
+  
+  UpReg = subset(deRes, log2FC >=  log2(fcthrehold) & FDR < qvalthreshold)
+  DownReg = subset(deRes, log2FC <= -log2(fcthrehold) & FDR < qvalthreshold)
+  
+  
+  deRes$Regulation[deRes$geneSymbol %in% UpReg$geneSymbol] = "Up"
+  deRes$Regulation[deRes$geneSymbol %in% DownReg$geneSymbol] = "Down"
+  
+  tohighlight = subset(deRes, geneSymbol %in% term_vs_term_selected_genes & Regulation != "nonSig" )
+  
+  deRes$neglog10FDR <- -log10(pmax(deRes$FDR, .Machine$double.eps))
+  y_cut <- -log10(qvalthreshold)
+  y_max    <- max(deRes$neglog10FDR, y_cut, na.rm = TRUE)
+  y_breaks <- sort(unique(c(pretty(c(0, y_max), n = 5))))
+  label_right <- as.expression(bquote(-log[10](.(qvalthreshold))))
+  
+  cmp2 = strsplit(cmp,split = "_vs_") %>% unlist()
+  
+  
+  p <-   ggplot(deRes, aes(x=log2FC, y=-log10(FDR), color=Regulation, fill=Regulation, label = geneSymbol)) +
+    rasterise(geom_point( alpha = 0.5,size=1.5),dpi = 300) +
+    geom_point(data = tohighlight,fill="black", color='black', size=2, stroke=0.75,shape=21) +
+    scale_color_manual(values = dirCols) +
+    scale_fill_manual(values = dirCols) +
+    geom_vline(xintercept = c(-1,1) * log2(fcthrehold),linetype='dashed') +
+    geom_hline(yintercept = -log10(qvalthreshold), linetype='dashed') +
+    geom_text_repel(data = tohighlight, color='black',size=4.5)
+  
+  if(tp == "T3"){
+    p = p + 
+      scale_y_continuous(
+        #breaks = y_breaks,
+        #labels = y_breaks,
+        expand = expansion(mult = c(0.02, 0.08)),
+        sec.axis = dup_axis(
+          name = NULL,
+          breaks = y_cut,
+          labels = label_right
+        )
+      )
+  }else{
+    p = p + 
+      scale_y_continuous(
+        #breaks = y_breaks,
+        #labels = y_breaks,
+        expand = expansion(mult = c(0.02, 0.08))
+      )
+  }
+  
+  
+  p = p +
+    theme_scp() +
+    labs(x = expression(-log[2](FDR)), y = expression(-log[10](FDR))) +
+    ggtitle(glue_collapse(rev(cmp2),sep = " vs ")) +
+    theme(legend.position = "none",
+          plot.title = element_text(hjust = 0.5),
+          plot.subtitle = element_text(hjust = 0.5),
+          axis.text = element_text(color = "black")
+    )
+  
+  volcano_plts_tp[[cmp]] = p
+  
+  ttl = glue_collapse(rev(cmp2),sep = "_vs_")
+  
+  #ggsave(filename = glue("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term/{cmp}/{ttl}_Volcano.pdf"), width = 5,height = 6,plot = p)
+  #ggsave(filename = glue("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term/{cmp}/{ttl}_Volcano.png"), width = 5,height = 6,plot = p)
+}
+
+}
+
+p3= patchwork::wrap_plots(volcano_plts_tp,ncol = 4)
+
+ggsave(filename = glue("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP_v2//Combined_Volcano.pdf"), width = 15,height = 6,plot = p3)
+
+print(p3)
+
+```
+
+
+
+```{r}
+byTP_sigDEG = list()
+
+for(tp in names(DEG_res_byTP)){
+  
+  for(cmp in names(DEG_res_byTP[[tp]])){
+    byTP_sigDEG[[cmp]] = subset(DEG_res_byTP[[tp]][[cmp]]$DE, abs(log2FC) >=1 & FDR < 0.05)
+    byTP_sigDEG[[cmp]] = byTP_sigDEG[[cmp]][,1:8]
+    byTP_sigDEG[[cmp]]$Comparison =  cmp
+  }  
+}
+
+byTP_sigDEG = bind_rows(byTP_sigDEG)
+
+
+byTP_sigDEG_up = subset(byTP_sigDEG, log2FC>0)
+byTP_sigDEG_down = subset(byTP_sigDEG, log2FC < 0)
+```
+
+
+```{r}
+Enrichment_analysis_TP = SCP::RunEnrichment(geneID = byTP_sigDEG$geneSymbol, 
+                                 geneID_groups = byTP_sigDEG$Comparison,
+                                    db = c("GO_BP","KEGG","Reactome"), 
+                                    species = "Homo_sapiens")
+```
+
+
+```{r fig.height=15, fig.width=15}
+deg_dout = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP/"
+    
+
+Enrichment_analysis_TP2 = Enrichment_analysis_TP
+```
+
+```{r fig.height=15, fig.width=15}
+toremove = c("Huntington","Alzheimer","Salmonella","HIV","Covid","anemia","virus", "neuro","cereb","liver","Parkinson",
+             "Malaria","African","Animal","SARS","G2","G1")
+
+for(w in toremove){
+  pos = grep(w,Enrichment_analysis_TP2$enrichment$Description,invert = T,ignore.case = T)
+  
+  Enrichment_analysis_TP2$enrichment = Enrichment_analysis_TP2$enrichment[pos,]
+}
+```
+
+
+
+```{r fig.height=15, fig.width=15}
+for(db in c("GO_BP","KEGG","Reactome")){
+  
+    Enrichment_analysis_TP2$enrichment$p.adjust = Enrichment_analysis_TP2$enrichment$pvalue
+    Enrichment_analysis_TP2$enrichment$qvalue = Enrichment_analysis_TP2$enrichment$pvalue
+    
+    
+    p = SCP::EnrichmentPlot(res = Enrichment_analysis_TP2, 
+                          db = db, 
+                          plot_type = "comparison",
+                          #enrichmap_mark = "hull",
+                          topTerm = 15,
+                          pvalueCutoff = 0.05,
+                          padjustCutoff = 0.05,
+                          enrichmap_show_keyword = TRUE, 
+                          character_width = 100,
+                          compare_only_sig = T,
+                          enrichmap_expand = c(0.5, 0.5),
+                          aspect.ratio = 2,
+                          ncol = 1) +
+    ggtitle(glue("Preterm vs Term (all DEG)")) +
+    theme(plot.title = element_text(hjust = 0.5))
+  
+    
+    png(file = glue("{deg_dout}/Term_vs_Preterm_byTimePoint"),width = 4,height = 6,res = 300,units = "in")
+    
+    ggsave(filename = glue("{deg_dout}/Term_vs_Preterm/{db}_enrichment.pdf"),width =15,height = 15 )
+    ggsave(filename = glue("{deg_dout}/Term_vs_Preterm/{db}_enrichment.png"),width =15,height = 15 )
+    
+    enrich_res = subset(Enrichment_analysis_term$enrichment, Database == db)
+    
+    enrich_res$pvalue = NULL
+    enrich_res$qvalue = NULL
+    
+    writeExcelSheet(data = enrich_res, outputFilePath = glue("{deg_dout}/Term_vs_Preterm/{db}_enrichment.xlsx"),sheetName = cmp)
+    
+    print(p)  
+  }
+```
+
+
+```{r}
+Enrichment_analysis_TP_up = SCP::RunEnrichment(geneID = byTP_sigDEG_up$geneSymbol, 
+                                 geneID_groups = byTP_sigDEG_up$Comparison,
+                                    db = c("GO_BP","KEGG","Reactome"), 
+                                    species = "Homo_sapiens")
+```
+
+
+```{r fig.height=15, fig.width=15}
+deg_dout = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP/"
+    
+
+Enrichment_analysis_TP_up2 = Enrichment_analysis_TP_up
+```
+
+```{r fig.height=15, fig.width=15}
+toremove = c("Huntington","Alzheimer","Salmonella","HIV","Covid","anemia","virus", "neuro","cereb","liver","Parkinson",
+             "Malaria","African","Animal","SARS","G2","G1")
+
+for(w in toremove){
+  pos = grep(w,Enrichment_analysis_TP_up2$enrichment$Description,invert = T,ignore.case = T)
+  
+  Enrichment_analysis_TP_up2$enrichment = Enrichment_analysis_TP_up2$enrichment[pos,]
+}
+```
+
+
+
+```{r fig.height=15, fig.width=15}
+for(db in c("GO_BP","KEGG","Reactome")){
+  
+  message(db)
+    Enrichment_analysis_TP_up2$enrichment$p.adjust = Enrichment_analysis_TP_up2$enrichment$pvalue
+    Enrichment_analysis_TP_up2$enrichment$qvalue = Enrichment_analysis_TP_up2$enrichment$pvalue
+    
+    
+    p = SCP::EnrichmentPlot(res = Enrichment_analysis_TP_up2, 
+                          db = db, 
+                          plot_type = "comparison",
+                          #enrichmap_mark = "hull",
+                          topTerm = 15,
+                          pvalueCutoff = 0.05,
+                          padjustCutoff = 0.05,
+                          enrichmap_show_keyword = TRUE, 
+                          character_width = 100,
+                          compare_only_sig = T,
+                          enrichmap_expand = c(0.5, 0.5),
+                          aspect.ratio = 2,
+                          ncol = 1) +
+    ggtitle("Term vs Preterm (up-regulated)") +
+    theme(plot.title = element_text(hjust = 0.5))
+  
+    
+    png(file = glue("{deg_dout}/Term_vs_Preterm_byTimePoint"),width = 4,height = 6,res = 300,units = "in")
+    
+    ggsave(filename = glue("{deg_dout}/Term_vs_Preterm_upRegulated/{db}_enrichment.pdf"),width =15,height = 15 )
+    ggsave(filename = glue("{deg_dout}/Term_vs_Preterm_upRegulated/{db}_enrichment.png"),width =15,height = 15 )
+    
+    enrich_res = subset(Enrichment_analysis_TP_up2$enrichment, Database == db)
+    
+    enrich_res$pvalue = NULL
+    enrich_res$qvalue = NULL
+    
+    writeExcelSheet(data = enrich_res, outputFilePath = glue("{deg_dout}/Term_vs_Preterm_upRegulated/{db}_enrichment.xlsx"),sheetName = cmp)
+    
+    print(p)  
+  }
+```
+
+```{r}
+Enrichment_analysis_TP_down = SCP::RunEnrichment(geneID = byTP_sigDEG_down$geneSymbol, 
+                                 geneID_groups = byTP_sigDEG_down$Comparison,
+                                    db = c("GO_BP","KEGG","Reactome"), 
+                                    species = "Homo_sapiens")
+```
+
+
+```{r fig.height=15, fig.width=15}
+deg_dout = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP/"
+    
+
+Enrichment_analysis_TP_down2 = Enrichment_analysis_TP_down
+```
+
+```{r fig.height=15, fig.width=15}
+toremove = c("Huntington","Alzheimer","Salmonella","HIV","Covid","anemia","virus", "neuro","cereb","liver","Parkinson",
+             "Malaria","African","Animal","SARS","G2","G1")
+
+for(w in toremove){
+  pos = grep(w,Enrichment_analysis_TP_down2$enrichment$Description,invert = T,ignore.case = T)
+  
+  Enrichment_analysis_TP_down2$enrichment = Enrichment_analysis_TP_down2$enrichment[pos,]
+}
+```
+
+
+
+```{r fig.height=15, fig.width=15}
+for(db in c("GO_BP","KEGG","Reactome")){
+  
+    Enrichment_analysis_TP_down2$enrichment$p.adjust = Enrichment_analysis_TP_down2$enrichment$pvalue
+    Enrichment_analysis_TP_down2$enrichment$qvalue = Enrichment_analysis_TP_down2$enrichment$pvalue
+    
+    
+    p = SCP::EnrichmentPlot(res = Enrichment_analysis_TP_down2, 
+                          db = db, 
+                          plot_type = "comparison",
+                          #enrichmap_mark = "hull",
+                          topTerm = 15,
+                          pvalueCutoff = 0.05,
+                          padjustCutoff = 0.05,
+                          enrichmap_show_keyword = TRUE, 
+                          character_width = 100,
+                          compare_only_sig = T,
+                          enrichmap_expand = c(0.5, 0.5),
+                          aspect.ratio = 2,
+                          ncol = 1) +
+    ggtitle("Term vs Preterm (down-regulated)") +
+    theme(plot.title = element_text(hjust = 0.5))
+  
+    
+    png(file = glue("{deg_dout}/Term_vs_Preterm_byTimePoint"),width = 4,height = 6,res = 300,units = "in")
+    
+    ggsave(filename = glue("{deg_dout}/Term_vs_Preterm_downRegulated/{db}_enrichment.pdf"),width =15,height = 15 )
+    ggsave(filename = glue("{deg_dout}/Term_vs_Preterm_downRegulated/{db}_enrichment.png"),width =15,height = 15 )
+    
+    enrich_res = subset(Enrichment_analysis_TP_down2$enrichment, Database == db)
+    
+    enrich_res$pvalue = NULL
+    enrich_res$qvalue = NULL
+    
+    writeExcelSheet(data = enrich_res, outputFilePath = glue("{deg_dout}/Term_vs_Preterm_downRegulated/{db}_enrichment.xlsx"),sheetName = cmp)
+    
+    print(p)  
+  }
+```
+
+## Plot only selected pathways 
+
+```{r fig.height=6, fig.width=8.5}
+Reactome_termPreterm_up_selected = readxl::read_xlsx("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP/Term_vs_Preterm_upRegulated/Reactome_enrichment (1) upregulated preterm.xlsx")
+
+
+Enrichment_analysis_TP_up3 = Enrichment_analysis_TP_up2
+
+for(db in c("Reactome")){
+  
+  message(db)
+    
+    Enrichment_analysis_TP_up3$enrichment = subset(Enrichment_analysis_TP_up2$enrichment, ID %in% Reactome_termPreterm_up_selected$ID)
+    Enrichment_analysis_TP_up3$enrichment$Groups = gsub("_.*","",Enrichment_analysis_TP_up3$enrichment$Groups)
+    p1 = SCP::EnrichmentPlot(res = Enrichment_analysis_TP_up3, 
+                          db = db, 
+                          plot_type = "comparison",
+                          #enrichmap_mark = "hull",
+                          topTerm = 15,
+                          pvalueCutoff = 0.05,
+                          padjustCutoff = 0.05,
+                          enrichmap_show_keyword = TRUE, 
+                          character_width = 100,
+                          compare_only_sig = T,
+                          enrichmap_expand = c(0.5, 0.5),
+                          aspect.ratio = 2,palette = "Reds",
+                          ncol = 1) +
+    ggtitle("Term vs Preterm (up-regulated)") +
+    theme(plot.title = element_text(hjust = 0.5))
+  
+  
+    ggsave(filename = glue("{deg_dout}/Term_vs_Preterm_upRegulated/{db}_enrichment_selected.pdf"),width =8.5,height = 6 )
+    ggsave(filename = glue("{deg_dout}/Term_vs_Preterm_upRegulated/{db}_enrichment_selected.png"),width =8.5,height = 6 )
+    
+    print(p1)  
+  }
+
+```
+
+
+```{r fig.height=6, fig.width=8.5}
+Reactome_termPreterm_down_selected = readxl::read_xlsx("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP/Term_vs_Preterm_downRegulated/Reactome_enrichment (2) down regulated.xlsx")
+
+
+Enrichment_analysis_TP_down3 = Enrichment_analysis_TP_down2
+
+for(db in c("Reactome")){
+  
+  message(db)
+    
+    Enrichment_analysis_TP_down3$enrichment = subset(Enrichment_analysis_TP_down2$enrichment, ID %in% Reactome_termPreterm_down_selected$ID)
+    Enrichment_analysis_TP_down3$enrichment$Groups = gsub("_.*","",Enrichment_analysis_TP_down3$enrichment$Groups)
+    
+    p = SCP::EnrichmentPlot(res = Enrichment_analysis_TP_down3, 
+                          db = db, 
+                          plot_type = "comparison",
+                          #enrichmap_mark = "hull",
+                          topTerm = 15,
+                          pvalueCutoff = 0.05,
+                          padjustCutoff = 0.05,
+                          enrichmap_show_keyword = TRUE, 
+                          character_width = 100,
+                          compare_only_sig = T,
+                          enrichmap_expand = c(0.5, 0.5),
+                          aspect.ratio = 2,palette = "Reds",
+                          ncol = 1) +
+    ggtitle("Term vs Preterm (down-regulated)") +
+    theme(plot.title = element_text(hjust = 0.5))
+  
+  
+    ggsave(filename = glue("{deg_dout}/Term_vs_Preterm_downRegulated/{db}_enrichment_selected.pdf"),width =8.5,height = 6 )
+    ggsave(filename = glue("{deg_dout}/Term_vs_Preterm_downRegulated/{db}_enrichment_selected.png"),width =8.5,height = 6 )
+    
+    print(p)  
+  }
+
+```
+
+```{r}
+p3 = p1 +p
+
+ggsave(filename = glue("{deg_dout}/Term_vs_Preterm_downRegulated/{db}_enrichment_combined.pdf"),width =18,height = 7.5,plot = p3)
+ggsave(filename = glue("{deg_dout}/Term_vs_Preterm_downRegulated/{db}_enrichment_combined.png"),width =18,height = 7.5 ,plot = p3)
+
+```
+
+################### GDM vs GDM-Control ###################
+
+```{r DEGAllSamples_2, eval=TRUE}
+
+comparisons = tibble(
+  Target = c("GDM"),
+  Control = c("GDMControl")
+)
+
+grpColors = c("GDM"="#8C510A",
+              "GDMControl"="#BD0026",
+              "Preterm"="#253494", 
+              "Term"="#006837")
+
+DEG_res_GDM_byTP <- list()
+for(tp in sort(unique(SamplesInfo$TimePoint))){
+  
+  cli::cli_h1(tp)
+  
+  DEG_res_GDM_byTP[[tp]] = list()
+  
+  for(i in 1:nrow(comparisons)){
+    grp1 = glue("{tp}_{comparisons$Target[i]}")
+    grp2 = glue("{tp}_{comparisons$Control[i]}")
+    
+    cmp = glue("{grp1}_vs_{grp2}")
+    cli::cli_h2(cmp)
+    
+    dout = file.path(deg_dout, tp,cmp)
+    fs::dir_create(dout)
+    dout = normalizePath(dout)
+  
+  
+    ## Re-calculate voom
+    BM_RNA_meta_tp = subset(SamplesInfo, GROUP %in% c(grp1, grp2))
+    BM_RNA_Counts_tp = BM_RNA_Counts[, rownames(BM_RNA_meta_tp)]
+    
+    dge_tp = DGEList(counts=BM_RNA_Counts_tp, 
+                    group= BM_RNA_meta_tp$GROUP)
+    
+    dge_tp <- calcNormFactors(dge_tp, method="TMMwsp")
+  
+    BM_tp_cpm = edgeR::cpm(dge_tp,log = FALSE)
+    
+    keep <- rowSums(cpm(BM_tp_cpm) >= 1) >= 3
+    dge_tp <- dge_tp[keep, , keep.lib.sizes=TRUE]
+    
+    TS = factor(BM_RNA_meta_tp$GROUP)
+    libSize = log1p(BM_RNA_meta_tp$libSize)
+    Batch = factor(BM_RNA_meta_tp$Batch)
+    
+    BM_tp_Design = model.matrix(~ 0 + TS + Batch  )
+    
+    colnames(BM_tp_Design) = gsub("^TS|^Batch","", colnames(BM_tp_Design))
+    BM_tp_v <- voom(dge_tp, BM_tp_Design, plot = T)
+    BM_tp_fit = lmFit(BM_tp_v, BM_tp_Design)
+  
+    
+    DEG_res_GDM_byTP[[tp]][[cmp]] = limmaVoomDEG(expr_fit = BM_tp_fit,
+                       voom_res = BM_tp_v,
+                       cmp =  cmp,
+                       samplesInfo =  SamplesInfo, 
+                       annotation = annotation,
+                       dout = dout,
+                       fcthreshold = 2,
+                       fdrthreshold = 0.2,
+                       cols = grpColors) 
+    
+    DEG_res_GDM_byTP[[tp]][[cmp]]$Stats$Target_Group = comparisons$Target[i]
+    DEG_res_GDM_byTP[[tp]][[cmp]]$Stats$Control_Group = comparisons$Control[i]
+    DEG_res_GDM_byTP[[tp]][[cmp]]$Stats = cbind(TimePoint=rep(tp,2), DEG_res_GDM_byTP[[tp]][[cmp]]$Stats)
+    
+    Up2 = subset(DEG_res_GDM_byTP[[tp]][[cmp]]$DE, log2FC >= 1 & FDR < 0.2)
+    Down2 = subset(DEG_res_GDM_byTP[[tp]][[cmp]]$DE, log2FC <= -1 & FDR < 0.2)
+    
+    DEstats = tibble(
+        TimePoint = tp,
+        Target_Group = comparisons$Target[i],
+        Control_Group = comparisons$Control[i],
+        nTarget_samples = unique(DEG_res_GDM_byTP[[tp]][[cmp]]$Stats$nTarget_samples),
+        nControl_samples = unique(DEG_res_GDM_byTP[[tp]][[cmp]]$Stats$nControl_samples),
+        Criteria = c("FC >= 2 & FDR < 0.2"),
+        Up = c( nrow(Up2)),
+        Down = c( nrow(Down2))
+      )
+   
+    DEstats$Total = DEstats$Up + DEstats$Down
+
+    
+    DEG_res_GDM_byTP[[tp]][[cmp]]$Stats = rbind(DEG_res_GDM_byTP[[tp]][[cmp]]$Stats, DEstats)
+  }
+  
+} 
+```
+
+
+```{r}
+deg_out="../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP"
+
+DEG_res_GDM_byTP = list()
+for(tp in c("T0","T1","T2","T3")){
+
+	DEG_res_GDM_byTP[[tp]] = list()
+	cmp = glue("{tp}_GDM_vs_{tp}_GDMControl")
+	deg.df = readr::read_tsv(glue("{deg_out}/{tp}/{cmp}/{cmp}_log2CPM.tsv"))
+
+	DEG_res_GDM_byTP[[tp]][[cmp]] = list(
+		DE = deg.df
+		)
+}
+```
+
+
+## Plot the number of DEG
+
+```{r DEGStats_AllSamples_3}
+gdm_tp_AllStats <- tibble()
+
+for(tp in names(DEG_res_GDM_byTP)){
+  
+  for(cmp in names(DEG_res_GDM_byTP[[tp]])){
+    gdm_tp_AllStats = rbind(gdm_tp_AllStats, DEG_res_GDM_byTP[[tp]][[cmp]]$Stats)
+    }
+}
+
+
+gdm_tp_AllStats$Comparison = glue("{gdm_tp_AllStats$Target_Group}_vs_{gdm_tp_AllStats$Control_Group}")
+gdm_tp_AllStats
+```
+
+```{r}
+gdm_tp_AllStats_lst = split(gdm_tp_AllStats, gdm_tp_AllStats$Comparison)
+
+
+for(cmp in names(gdm_tp_AllStats_lst)){
+  
+  fc2_stats = gdm_tp_AllStats_lst[[cmp]] %>% 
+    as_tibble() %>%
+    mutate(Down = -Down) %>%
+    filter(stringr::str_detect(Criteria, pattern = "FDR")) %>%
+    filter(stringr::str_detect(Criteria, pattern = "0.2")) %>%
+    dplyr::select(TimePoint ,Target_Group , Comparison, Up, Down)  %>%
+  pivot_longer(where(is.numeric),names_to = "Direction", values_to = "nDEG") %>%
+  dplyr::mutate(nDEG = abs(nDEG))
+  
+  
+  fc2_stats$Direction = factor(fc2_stats$Direction, levels = c("Up","Down"))
+
+ p = plotthis::BarPlot(fc2_stats, x="TimePoint", y='nDEG',group_by = "Direction", position = "stack",x_text_angle = 45, palette = "Set1",aspect.ratio = 1.5)
+  
+   # Add per-segment counts (center of each stack segment)
+  p <- p +
+    ggplot2::geom_text(
+      data = fc2_stats,
+      ggplot2::aes(x = TimePoint, y = nDEG, label = nDEG, group = Direction),
+      position = ggplot2::position_stack(vjust = 0.5),
+      size = 5,
+      color = "white",
+      na.rm = TRUE
+    ) +
+    ggtitle(label = cmp) +
+    theme(plot.title = element_text(hjust = 0.5,size = 11)) +
+    scale_y_sqrt()
+
+  print(p)
+  
+  ggsave(filename = glue("{deg_dout}/GDM_TimeCourse_DEG_stats.pdf"),width = 5,height = 4,plot = p)
+  ggsave(filename = glue("{deg_dout}/GDM_TimeCourse_DEG_stats.png"),width = 5,height = 4,plot = p)
+
+}
+```
+
+```{r}
+gdm_byTP_sigDEG = list()
+
+for(tp in names(DEG_res_GDM_byTP)){
+  
+  for(cmp in names(DEG_res_GDM_byTP[[tp]])){
+    gdm_byTP_sigDEG[[cmp]] = subset(DEG_res_GDM_byTP[[tp]][[cmp]]$DE, abs(log2FC) >=1 & P.Value < 0.05)
+    
+    if(nrow(gdm_byTP_sigDEG[[cmp]])>0){
+      gdm_byTP_sigDEG[[cmp]] = gdm_byTP_sigDEG[[cmp]][,1:8]
+      gdm_byTP_sigDEG[[cmp]]$Comparison =  cmp  
+    }else{
+      gdm_byTP_sigDEG[[cmp]] = NULL
+    }
+  }  
+}
+
+gdm_byTP_sigDEG = bind_rows(gdm_byTP_sigDEG)
+
+
+gdm_byTP_sigDEG_up = subset(gdm_byTP_sigDEG, log2FC>0)
+gdm_byTP_sigDEG_down = subset(gdm_byTP_sigDEG, log2FC < 0)
+```
+
+
+
+
+```{r}
+Enrichment_analysis_gdm_TP_up = SCP::RunEnrichment(geneID = gdm_byTP_sigDEG_up$geneSymbol, 
+                                 geneID_groups = gdm_byTP_sigDEG_up$Comparison,
+                                    db = c("GO_BP","KEGG","Reactome"), 
+                                    species = "Homo_sapiens")
+```
+
+
+```{r fig.height=15, fig.width=15}
+deg_dout = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP/"
+```
+
+```{r fig.height=15, fig.width=15}
+toremove = c("Huntington","Alzheimer","Salmonella","HIV","Covid","anemia","virus", "neuro","cereb","liver","Parkinson",
+             "Malaria","African","Animal","SARS","G2","G1")
+
+Enrichment_analysis_gdm_TP_up2 = Enrichment_analysis_gdm_TP_up
+
+for(w in toremove){
+  pos = grep(w,Enrichment_analysis_gdm_TP_up2$enrichment$Description,invert = T,ignore.case = T)
+  
+  Enrichment_analysis_gdm_TP_up2$enrichment = Enrichment_analysis_gdm_TP_up2$enrichment[pos,]
+}
+```
+
+
+```{r fig.height=15, fig.width=15}
+for(db in c("GO_BP","KEGG","Reactome")){
+  
+  message(db)
+    Enrichment_analysis_gdm_TP_up2$enrichment$p.adjust = Enrichment_analysis_gdm_TP_up2$enrichment$pvalue
+    Enrichment_analysis_gdm_TP_up2$enrichment$qvalue = Enrichment_analysis_gdm_TP_up2$enrichment$pvalue
+    
+    
+    p = SCP::EnrichmentPlot(res = Enrichment_analysis_gdm_TP_up2, 
+                          db = db, 
+                          plot_type = "comparison",
+                          #enrichmap_mark = "hull",
+                          topTerm = 15,
+                          pvalueCutoff = 0.05,
+                          padjustCutoff = 0.05,
+                          enrichmap_show_keyword = TRUE, 
+                          character_width = 100,
+                          compare_only_sig = T,
+                          enrichmap_expand = c(0.5, 0.5),
+                          aspect.ratio = 2,
+                          ncol = 1) +
+    ggtitle("Term vs Preterm (up-regulated)") +
+    theme(plot.title = element_text(hjust = 0.5))
+  
+    
+    png(file = glue("{deg_dout}/Term_vs_Preterm_byTimePoint"),width = 4,height = 6,res = 300,units = "in")
+    
+    #ggsave(filename = glue("{deg_dout}/Term_vs_Preterm_upRegulated/{db}_enrichment.pdf"),width =15,height = 15 )
+    #ggsave(filename = glue("{deg_dout}/Term_vs_Preterm_upRegulated/{db}_enrichment.png"),width =15,height = 15 )
+    
+    enrich_res = subset(Enrichment_analysis_gdm_TP_up2$enrichment, Database == db)
+    
+    enrich_res$pvalue = NULL
+    enrich_res$qvalue = NULL
+    
+    #writeExcelSheet(data = enrich_res, outputFilePath = glue("{deg_dout}/Term_vs_Preterm_upRegulated/{db}_enrichment.xlsx"),sheetName = cmp)
+    
+    print(p)  
+  }
+```
+
+```{r}
+Enrichment_analysis_gdm_TP_down = SCP::RunEnrichment(geneID = gdm_byTP_sigDEG_down$geneSymbol, 
+                                 geneID_groups = gdm_byTP_sigDEG_down$Comparison,
+                                    db = c("GO_BP","KEGG","Reactome"), 
+                                    species = "Homo_sapiens")
+```
+
+## Try GSEA analysis
+
+```{r}
+gdm_GSEA_enrichments <- list()
+
+for(db in names(GMTs)){
+  message(glue("#################### {db} ####################"))
+  gdm_GSEA_enrichments[[db]] = list()
+  
+  for(tp in names(DEG_res_GDM_byTP)){
+
+    for(cmp in names(DEG_res_GDM_byTP[[tp]])){
+        message(cmp)
+        geneList = -DEG_res_GDM_byTP[[tp]][[cmp]]$DE$log2FC * -log10(DEG_res_GDM_byTP[[tp]][[cmp]]$DE$P.Value)
+        names(geneList) = DEG_res_GDM_byTP[[tp]][[cmp]]$DE$geneSymbol
+        geneList = sort(geneList,decreasing = TRUE) 
+        geneList = geneList[geneList!= 0]
+        
+        logger::log_info("Started GSEA analysis ....")
+        enrich_res <- GSEA(
+          geneList = geneList,
+          minGSSize = 5,
+          maxGSSize = 500,
+          nPermSimple = 1e5, 
+          #eps = 0,
+          pAdjustMethod = "BH",
+          pvalueCutoff = Inf,
+          TERM2GENE = GMTs[[db]],
+          by = "fgsea",
+          verbose = FALSE
+        )
+        gdm_GSEA_enrichments[[db]][[cmp]] = enrich_res  
+        logger::log_info("DONE")
+    }
+  }
+}
+```
+
+
+```{r}
+
+lst= gdm_GSEA_enrichments$reactome %>%
+  imap(.f = function(res,cmp){
+    return(res@result %>% as.data.frame())
+  })
+
+fs::dir_create(glue("{deg_dout}/GDM_vs_GDMControl"))
+writeListToExcelSheet(data_list = lst, outputFilePath = glue("{deg_dout}/GDM_vs_GDMControl/GDM_vs_GDMControl_REACTOME_GSEA.xlsx"))
+```
+
+
+```{r fig.height=8, fig.width=6}
+toremove = c("Huntington","Alzheimer","Salmonella","HIV","Covid","anemia","virus", "neuro","cereb","liver","Parkinson",
+             "Malaria","African","Animal","SARS","G2","G1","mitotic","phase","chromat","splicing",
+             "infection","ribosoma","Kineto","RRNA","40S","translation","intron","strand","DNA","influenza","chromosome",
+             "Kineto","CYCLE")
+
+p = GSEAPlot(gdm_GSEA_enrichments$reactome,pvalueCutoff =  0.01,padjustCutoff = 1, toremove = toremove,palette = "RdBu",topTerm = 10)
+
+
+ggsave(filename = glue("{deg_dout}/GDM_vs_GDMControl/{db}_GSEA_enrichment.pdf"),width =6,height = 8 )
+ggsave(filename = glue("{deg_dout}/GDM_vs_GDMControl/{db}_GSEA_enrichment.png"),width =6,height = 8 )
+
+print(p)
+```
+
+
+
+
+```{r fig.height=5, fig.width=8}
+Reactome_pthy_gdm_selected = readxl::read_xlsx("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP/GDM_vs_GDMControl/GDM_vs_GDMControl_REACTOME_GSEA_selected.xlsx")
+Reactome_pthy_gdm_selected2 = readxl::read_xlsx("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP/GDM_vs_GDMControl/GDM_vs_GDMControl_REACTOME_GSEA_withDEG_genes_Selected2.xlsx")
+
+Reactome_pthy_gdm_selected = rbind(Reactome_pthy_gdm_selected, Reactome_pthy_gdm_selected2)
+
+GDM_TO_Enrichment_analysis = gdm_GSEA_enrichments$reactome$T0_GDM_vs_T0_GDMControl
+
+GDM_TO_Enrichment_analysis@result = subset(GDM_TO_Enrichment_analysis@result, ID %in% Reactome_pthy_gdm_selected$ID)
+
+GDM_TO_Enrichment_analysis.df = as.data.frame(GDM_TO_Enrichment_analysis)
+
+GDM_TO_Enrichment_analysis.df$log10pvalue = -log10(GDM_TO_Enrichment_analysis.df$pvalue)
+
+
+p = plotthis::SplitBarPlot(GDM_TO_Enrichment_analysis.df,x= "NES",y= "ID",
+                           alpha_by = "log10pvalue",
+                           palcolor = c("red3","royalblue"),
+                           aspect.ratio = 0.4)
+
+ggsave(plot = p,width = 8,height = 5,filename = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP/GDM_vs_GDMControl/GDM_vs_GDMControl_REACTOME_GSEA_selected.pdf")
+
+ggsave(plot = p,width = 8,height = 5,filename = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP/GDM_vs_GDMControl/GDM_vs_GDMControl_REACTOME_GSEA_selected.png")
+
+print(p)
+```
+
+
+## Plot volcano of selected genes
+
+```{r}
+Reactome_pthy_gdm_selected = readxl::read_xlsx("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP/GDM_vs_GDMControl/GDM_vs_GDMControl_REACTOME_GSEA.xlsx")
+
+gdm_core_enrichment = strsplit(Reactome_pthy_gdm_selected$core_enrichment, split = "/") %>%
+  unlist() %>% unique()
+
+gdm_vs_control_selected_genes = c("RGS16", #involved in immune and inflammatory responses
+                                  "RHCE","RHD",
+                                  "F2RL3","KEL"
+                                  
+                                )
+
+deRes = DEG_res_GDM_byTP$T0$T0_GDM_vs_T0_GDMControl$DE
+
+UpReg = subset(deRes, log2FC >=  log2(fcthrehold) & FDR < 0.2)
+DownReg = subset(deRes, log2FC <= -log2(fcthrehold) & FDR < 0.2)
+
+deRes$Regulation = "nonSig"
+deRes$Regulation[deRes$geneSymbol %in% UpReg$geneSymbol] = "Up"
+deRes$Regulation[deRes$geneSymbol %in% DownReg$geneSymbol] = "Down"
+
+tohighlight = subset(deRes, geneSymbol %in% gdm_vs_control_selected_genes & Regulation != "nonSig" )
+
+idx = c()
+for(g in tohighlight$geneSymbol){
+  
+  pos = grep(g, Reactome_pthy_gdm$core_enrichment)
+  idx = c(idx,pos) %>% unique()
+}
+
+Reactome_pthy_gdm_withDEG = Reactome_pthy_gdm[idx,]
+
+writeExcelSheet(tohighlight ,sheetName = "DEG_Core_genes",outputFilePath = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP/GDM_vs_GDMControl/GDM_vs_GDMControl_T0_REACTOME_GSEA_DEG_genes.xlsx")
+
+writeExcelSheet(Reactome_pthy_gdm_withDEG ,sheetName = "Pathway_with_DEG",outputFilePath = "../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP/GDM_vs_GDMControl/GDM_vs_GDMControl_REACTOME_GSEA_withDEG_genes.xlsx")
+```
+
+```{r fig.height=6, fig.width=15}
+require(ggrastr)
+qvalthreshold = 0.2
+fcthrehold=2
+dirCols = c("grey80","red3","royalblue")
+names(dirCols) =  c("nonSig","Up","Down")
+
+volcano_plts_tp = list()
+for(tp in names(DEG_res_GDM_byTP)){
+  
+  for(cmp in names(DEG_res_GDM_byTP[[tp]])){
+  
+  deRes = DEG_res_GDM_byTP[[tp]][[cmp]]$DE
+  deRes$log2FC = deRes$log2FC
+  
+  deRes$Regulation <- 'nonSig'
+  
+  
+  UpReg = subset(deRes, log2FC >=  log2(fcthrehold) & FDR < qvalthreshold)
+  DownReg = subset(deRes, log2FC <= -log2(fcthrehold) & FDR < qvalthreshold)
+  
+  
+  deRes$Regulation[deRes$geneSymbol %in% UpReg$geneSymbol] = "Up"
+  deRes$Regulation[deRes$geneSymbol %in% DownReg$geneSymbol] = "Down"
+  
+  tohighlight = subset(deRes, geneSymbol %in% gdm_vs_control_selected_genes & Regulation != "nonSig" )
+  tohighlight = subset(deRes, geneSymbol %in% gdm_vs_control_selected_genes )
+  
+  deRes$neglog10FDR <- -log10(pmax(deRes$FDR, .Machine$double.eps))
+  y_cut <- -log10(qvalthreshold)
+  y_max    <- max(deRes$neglog10FDR, y_cut, na.rm = TRUE)
+  y_breaks <- sort(unique(c(pretty(c(0, y_max), n = 5))))
+  label_right <- as.expression(bquote(-log[10](.(qvalthreshold))))
+  
+  cmp2 = strsplit(cmp,split = "_vs_") %>% unlist()
+  
+  
+  p <-   ggplot(deRes, aes(x=log2FC, y=-log10(FDR), color=Regulation, fill=Regulation, label = geneSymbol)) +
+    rasterise(geom_point( alpha = 0.5,size=1.5),dpi = 300) +
+    geom_point(data = tohighlight,fill="black", color='black', size=2, stroke=0.75,shape=21) +
+    scale_color_manual(values = dirCols) +
+    scale_fill_manual(values = dirCols) +
+    geom_vline(xintercept = c(-1,1) * log2(fcthrehold),linetype='dashed') +
+    geom_hline(yintercept = -log10(qvalthreshold), linetype='dashed') +
+    geom_text_repel(data = tohighlight, color='black',size=4.5)
+  
+  if(tp == "T0"){
+    p = p + 
+      scale_y_continuous(
+        #breaks = y_breaks,
+        #labels = y_breaks,
+        expand = expansion(mult = c(0.02, 0.08)),
+        sec.axis = dup_axis(
+          name = NULL,
+          breaks = y_cut,
+          labels = label_right
+        )
+      )
+  }else{
+    p = p + 
+      scale_y_continuous(
+        #breaks = y_breaks,
+        #labels = y_breaks,
+        expand = expansion(mult = c(0.02, 0.08))
+      )
+  }
+  
+  
+  p = p +
+    theme_scp() +
+    labs(x = expression(-log[2](FDR)), y = expression(-log[10](FDR))) +
+    ggtitle(glue_collapse(rev(cmp2),sep = " vs ")) +
+    theme(legend.position = "none",
+          plot.title = element_text(hjust = 0.5),
+          plot.subtitle = element_text(hjust = 0.5),
+          axis.text = element_text(color = "black")
+    )
+  
+  volcano_plts_tp[[cmp]] = p
+  
+  ttl = glue_collapse(rev(cmp2),sep = "_vs_")
+  
+  ggsave(filename = glue("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP_v2/{tp}/{cmp}/{ttl}_Volcano.pdf"), width = 5,height = 6,plot = p)
+  ggsave(filename = glue("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_Term/{cmp}/{ttl}_Volcano.png"), width = 5,height = 6,plot = p)
+}
+
+}
+
+p3= patchwork::wrap_plots(volcano_plts_tp,ncol = 4)
+
+ggsave(filename = glue("../data/BM_RNAseq_v2/BloodTranscriptome_DEG_TP_v2//Combined_Volcano.pdf"), width = 15,height = 6,plot = p3)
+
+print(p3)
+
+```

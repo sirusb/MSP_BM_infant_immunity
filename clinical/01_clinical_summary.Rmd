@@ -1,0 +1,180 @@
+---
+title: "Clinical Summary"
+author: "Mohamed Nadhir Djekidel"
+date: "2025-11-16"
+output: html_document
+---
+
+
+```{r message=FALSE, warning=FALSE, include=FALSE}
+suppressPackageStartupMessages(require(tidyverse))
+suppressPackageStartupMessages(require(glue))
+suppressPackageStartupMessages(require(gt))
+suppressPackageStartupMessages(require(gtsummary))
+
+source("../R/utils.R")
+```
+
+```{r message=FALSE, warning=FALSE, include=FALSE, paged.print=FALSE}
+sheets = readxl::excel_sheets("../data-raw/Complete of BaselineData.xlsx")
+
+baseline_data = list()
+
+cols = NULL
+
+for(st in sheets){
+  baseline_data[[st]] = readxl::read_xlsx("../data-raw/Complete of BaselineData.xlsx",sheet = st)
+  
+  if(is.null(cols)){
+    cols =  colnames(baseline_data[[st]])
+  }else{
+    cols = intersect(cols, colnames(baseline_data[[st]]))
+  }
+}
+
+baseline_data = lapply(baseline_data, function(df) {
+    df = df[,cols]
+    df$DateGDM_Diagnosis = as.character(df$DateGDM_Diagnosis)
+    df
+  })
+
+```
+
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+TB_vs_PTB = baseline_data$`Preterm-term combined`
+
+TB_vs_PTB$Age = as.numeric(TB_vs_PTB$Age)
+TB_vs_PTB$EGA = as.numeric(TB_vs_PTB$EGA)
+TB_vs_PTB$Height = as.numeric(TB_vs_PTB$Height)
+TB_vs_PTB$Weight = as.numeric(TB_vs_PTB$Weight)
+TB_vs_PTB$EnrolmentBMI = as.numeric(TB_vs_PTB$EnrolmentBMI)
+
+
+
+TB_vs_PTB$BirthWeight = as.numeric(TB_vs_PTB$BirthWeight)
+TB_vs_PTB$BirthWeight = as.numeric(TB_vs_PTB$BirthWeight)
+TB_vs_PTB$HeadCircumference = as.numeric(TB_vs_PTB$HeadCircumference)
+
+
+tbl_summary(
+  TB_vs_PTB,
+  include = c(
+    Age, EGA,Height,Weight,
+    EnrolmentBMI,
+    Gravida, Parity, Smoking, BPsbp, BPdbp, 
+    BMICategoriesEnrol,
+    AB_Use,AB_1stTM,AB_2ndTM,AB_3rdTM,AB_Delivery,
+    
+    BirthWeight, HeadCircumference
+  ),
+  by = FinalOutcome,
+  missing = "no",
+  type = list(
+    Age ~ "continuous",
+    EGA ~ "continuous",
+    Gravida ~ "continuous",
+    Parity ~ "continuous",
+    EnrolmentBMI ~ "continuous",
+    Height ~ "continuous",
+    Weight ~ "continuous",
+    BPsbp ~ "continuous",
+    BPdbp ~ "continuous",
+    BirthWeight ~ "continuous",
+    HeadCircumference ~ "continuous",
+    Smoking ~ "categorical",
+    BMICategoriesEnrol ~ "categorical",
+    AB_Use ~ "categorical",
+    AB_1stTM ~ "categorical",
+    AB_2ndTM ~ "categorical",
+    AB_3rdTM ~ "categorical",
+    AB_Delivery ~ "categorical"
+  ),
+  statistic = list(
+    all_continuous() ~ "{mean} ({sd})",
+    all_categorical() ~ "{n} / {N} ({p}%)"
+  ),
+  digits = all_continuous() ~ 2
+) |>
+  add_n() |>
+  add_p() |>
+  add_difference() |>
+  modify_header(label = "**Variable**") |>
+  bold_labels() |>
+    modify_caption("**Table1: TB vs PTB**") |>
+  as_gt() #|>
+  #gt::gtsave(filename="TB_vs_PTB_StatisticalSummary.docx",path="../data")
+```
+
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+GDM_vs_Controls = baseline_data[c("GDM","GDM Control")] |>
+  imap(.f = function(df,grp){
+    df$FinalOutcome = grp
+    return(df)
+  }) |>
+  bind_rows()
+
+GDM_vs_Controls$Age = as.numeric(GDM_vs_Controls$Age)
+GDM_vs_Controls$EGA = as.numeric(GDM_vs_Controls$EGA)
+GDM_vs_Controls$Height = as.numeric(GDM_vs_Controls$Height)
+GDM_vs_Controls$Weight = as.numeric(GDM_vs_Controls$Weight)
+GDM_vs_Controls$EnrolmentBMI = as.numeric(GDM_vs_Controls$EnrolmentBMI)
+
+
+
+GDM_vs_Controls$BirthWeight = as.numeric(GDM_vs_Controls$BirthWeight)
+GDM_vs_Controls$BirthWeight = as.numeric(GDM_vs_Controls$BirthWeight)
+GDM_vs_Controls$HeadCircumference = as.numeric(GDM_vs_Controls$HeadCircumference)
+
+
+tbl_summary(
+  GDM_vs_Controls,
+  include = c(
+    Age, EGA,Height,Weight,
+    EnrolmentBMI,
+    Gravida, Parity, 
+    #Smoking, 
+    BPsbp, BPdbp, 
+    BMICategoriesEnrol,
+    AB_Use,AB_1stTM,AB_2ndTM,AB_3rdTM,AB_Delivery,
+    
+    BirthWeight, HeadCircumference
+  ),
+  by = FinalOutcome,
+  missing = "no",
+  type = list(
+    Age ~ "continuous",
+    EGA ~ "continuous",
+    Gravida ~ "continuous",
+    Parity ~ "continuous",
+    EnrolmentBMI ~ "continuous",
+    Height ~ "continuous",
+    Weight ~ "continuous",
+    BPsbp ~ "continuous",
+    BPdbp ~ "continuous",
+    BirthWeight ~ "continuous",
+    HeadCircumference ~ "continuous",
+    #Smoking ~ "categorical",
+    BMICategoriesEnrol ~ "categorical",
+    AB_Use ~ "categorical",
+    AB_1stTM ~ "categorical",
+    AB_2ndTM ~ "categorical",
+    AB_3rdTM ~ "categorical",
+    AB_Delivery ~ "categorical"
+  ),
+  statistic = list(
+    all_continuous() ~ "{mean} ({sd})",
+    all_categorical() ~ "{n} / {N} ({p}%)"
+  ),
+  digits = all_continuous() ~ 2
+) |>
+  add_n() |>
+  add_p() |>
+  add_difference() |>
+  modify_header(label = "**Variable**") |>
+  bold_labels() |>
+   modify_caption("**Table1: GDM vs Controls**") |>
+  as_gt() |>
+  gt::gtsave(filename="GDM_vs_Controls_StatisticalSummary.docx",path="../data")
+```

@@ -1,0 +1,2647 @@
+---
+title: "Microbiome group comparisons and sharing summaries"
+author: "Mohamed Nadhir Djekidel"
+date: "2025-07-08"
+output: html_document
+---
+
+
+```{r manuscript_setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+library(glue)
+library(microeco)
+library(tidyplots)
+library(patchwork)
+source("../R/utils.R")
+# Optional locally stored checkpoint; data and workspaces are not in this repository.
+checkpoint <- Sys.getenv("BM_ANALYSIS_WORKSPACE", unset = "")
+if (nzchar(checkpoint)) load(checkpoint, envir = .GlobalEnv)
+required_objects <- c("MB_InfantMother_mobj")
+missing_objects <- required_objects[!vapply(required_objects, exists, logical(1), inherits = TRUE)]
+if (length(missing_objects)) {
+  stop("Run the prerequisite analyses in this R session, or set BM_ANALYSIS_WORKSPACE. Missing: ",
+       paste(missing_objects, collapse = ", "))
+}
+```
+
+## Run differential abundance by Term vs Pre-term 
+
+```{r fig.height=8, fig.width=6}
+require(GUniFrac)
+
+
+# MB_InfantMother_mobj$BreastMilk$mobj$sample_table
+# 
+# pos = grep("^C",rownames(MB_InfantMother_mobj$BreastMilk$mobj$sample_table))
+# MB_InfantMother_mobj$BreastMilk$mobj$sample_table$Stage[pos] = "Colostrum"
+# 
+# pos = grep("^M",rownames(MB_InfantMother_mobj$BreastMilk$mobj$sample_table))
+# MB_InfantMother_mobj$BreastMilk$mobj$sample_table$Stage[pos] = "Mature"
+
+
+MB_InfantMother_Preterm_diff_v2 = MB_InfantMother_mobj[3:4] %>%
+  imap(.f=function(res, tissue){
+    
+    cli::cli_h1(tissue)
+    
+    mobj = clone(res$mobj)
+    mobj$sample_table$Stage = droplevels(mobj$sample_table$Stage)
+    
+    mobj$sample_table = subset(mobj$sample_table, Group %in% c("Preterm","Term"))
+    mobj$filter_pollution()$tidy_dataset()$filter_taxa()
+    
+    
+    mobj = mobj$cal_abund()
+  
+    ## Get differential species by Stage
+    
+    diff_res = list()
+    
+    for(stage in levels(mobj$sample_table$Stage)){
+    
+       glue("../data/BM_reAnalysis2/Analysis/{tissue}/Preterm_Term_noCovar_v2/{stage}")
+       mobj_stg = clone(mobj)
+       mobj_stg$sample_table = subset(mobj_stg$sample_table, Stage == stage )
+       
+       cs =colSums(mobj_stg$otu_table)
+       # keep only samples with at least 4000 reads
+       tokeep = colnames(mobj_stg$otu_table)[cs>=4000]
+       
+       mobj_stg$sample_table = mobj_stg$sample_table[tokeep,]
+       
+       mobj_stg$filter_pollution()$tidy_dataset()$filter_taxa()
+       
+       mobj_stg$sample_table$Group = factor(mobj_stg$sample_table$Group, levels = c("Term","Preterm")) 
+       mobj_stg = mobj_stg$cal_abund()
+       
+       tmp = trans_norm$new(dataset = mobj_stg)
+       # rarefaction
+       mt_rarefied <- tmp$norm(method = "rarefy", sample.size = min(colSums(mobj_stg$otu_table)))
+       mt_rarefied$cal_betadiv(unifrac = TRUE,method = "bray")
+       
+    
+       diff_res[[stage]] = list()
+       
+       for(rank in c("Genus","Species")){
+         
+         logger::log_info(rank)
+         
+         dout = glue("../data/BM_reAnalysis2/Analysis/{tissue}/Preterm_Term_noCovar_v2/{stage}/{rank}")
+         fs::dir_create(dout)
+         formula ="~Age +  Gravida + Parity"
+         tst_species <- trans_diff$new(dataset = mobj_stg, 
+                                       method = "wilcox",
+                                       group = "Group",
+                                       p_adjust_method ="none",
+                                       formula = "Group", 
+                                       taxa_level = rank, 
+                                       transformation = "clr", 
+                                       remove_unknown  = FALSE,
+                                       alpha = 0.2,
+                                       filter_thres = 0.001)
+         
+         
+         dat = mobj_stg$taxa_abund[[rank]]
+            
+          rownames(dat) = switch(rank,
+                               "Species" = gsub(".*\\|s__", "s__", rownames(dat)),
+                               "Genus" = gsub(".*\\|g__", "g__", rownames(dat)),
+                               "Phylum" = gsub(".*\\|p__", "p__", rownames(dat)))
+          dat = data.matrix(dat)
+          
+          rs = rowSums(dat>0)
+          dat = dat[rs>3,]
+          
+          prev = 0.01
+          
+          if(tissue == "Stool"){
+            prev = 0.01
+          }
+       
+          zicoseq.diff <- GUniFrac::ZicoSeq(feature.dat = dat,
+                                  meta.dat =mobj_stg$sample_table,
+                                  feature.dat.type = "proportion",
+                                  grp.name = "Group",
+                                  #adj.name = c("Age","Gravida","Parity"),
+                                  strata = NULL ,
+                                  prev.filter = prev,
+                                  perm.no = 999,
+                                  excl.pct = 0.2,
+                                  outlier.pct = 0.03
+          )
+          
+          ## TODO: Do wilcoxon
+          
+          relAbundance = zicoseq.diff$feature.dat
+          abund.df = reshape2::melt(relAbundance)
+          colnames(abund.df) = c(rank,"SampleID","value")
+          abund.df = cbind(abund.df,mobj_stg$sample_table[abund.df$SampleID,c("Group"),drop=FALSE])
+        
+          case ="Preterm"
+          control="Term"
+        
+        
+          log2FC = abund.df %>%
+            group_by(!!sym(rank), Group) %>%
+            summarise(mean_value = mean(value,na.rm = TRUE) ) %>%
+            spread(Group, mean_value) %>%
+            mutate(log2FC = log2((!!sym(case)+1e-5)/ (!!sym(control) + 1e-5))) %>%
+            arrange(-log2FC)
+          
+          zicoseq_out = tibble(taxa = names(zicoseq.diff$p.raw),
+                     pvalue = zicoseq.diff$p.raw,
+                     padj = zicoseq.diff$p.adj.fdr[names(zicoseq.diff$p.raw)],
+                     var.explained =  zicoseq.diff$R2[names(zicoseq.diff$p.raw),1]
+          )
+          
+          colnames(zicoseq_out)[1] = rank
+          zicoseq_out= dplyr::full_join(zicoseq_out,log2FC) 
+          
+          zicoseq_out = as.data.frame(zicoseq_out)
+          rownames(zicoseq_out) = zicoseq_out[[rank]]
+          
+          zicoseq_out$padj = zicoseq_out$pvalue
+          
+          volcano = plotthis::VolcanoPlot(zicoseq_out,x = "log2FC",y="padj",nlabel = 20,x_cutoff = 1,y_cutoff = 0.05)
+          
+          ggsave(filename = glue("{dout}/{stage}_Preterm_Term_volcano.pdf"),width = 6,height = 8)
+          ggsave(filename = glue("{dout}/{stage}_Preterm_Term_volcano.png"),width = 6,height = 8)
+          
+          
+          sigSpecies = subset(zicoseq_out, padj < 0.2 & abs(log2FC) >=1)
+          
+          if(nrow(sigSpecies)>0){            
+            sig_mat = dat[sigSpecies[[rank]], ,drop=FALSE] %>%
+              as.data.frame() %>%
+              rownames_as_column("Species") %>%
+              pivot_longer(!Species,names_to = "Sample")
+            
+            sig_mat$Stage = mobj_stg$sample_table[sig_mat$Sample,]$Stage
+        
+            sig_mat$Group = mobj_stg$sample_table[sig_mat$Sample,]$Group
+            
+            sig_mat = sig_mat %>%
+                dplyr::group_by(Species,Stage) %>%
+                dplyr::mutate(value = datawizard::winsorize(value,threshold=0.1)) %>%
+                dplyr::ungroup()
+            
+            plt = sig_mat |>
+                tidyplot(x = Group, y = value, color = Group) |> 
+                add_mean_dash() |> 
+                add_sem_errorbar() |> 
+                add_data_points_beeswarm() |> 
+                add_test_asterisks(hide_info = TRUE,hide.ns = F) |>  
+                add_boxplot() |> 
+                split_plot(by=Species,nrow = 5, ncol = 4) 
+            
+            plt |>
+            save_plot(filename = glue("{dout}/{stage}_Preterm_Term_boxplot.pdf"),width = 10,height = 10,units = "in")
+            
+            plt |>
+            save_plot(filename = glue("{dout}/{stage}_Preterm_Term_boxplot.png"),width = 10,height = 10,units = "in")
+          }
+          
+          
+          sigSpecies2 = subset(tst_species$res_diff, Significance != "ns")
+          sigSpecies2[[rank]] = switch(rank,
+                                       "Species" = gsub(".*\\|s__", "s__", sigSpecies2$Taxa), 
+                                       "Genus" = gsub(".*\\|g__", "g__", sigSpecies2$Taxa))
+          
+          sigSpecies2 = sigSpecies2[ sigSpecies2[[rank]] %in% rownames(dat),] 
+          
+          sigSpecies2= dplyr::left_join(sigSpecies2,log2FC) 
+          
+          sigSpecies2 = filter(sigSpecies2, abs(log2FC)>=1)
+          
+          
+          if(nrow(sigSpecies2)>0){    
+            
+            sig_mat = dat[unique(sigSpecies2[[rank]]), ,drop=FALSE] %>%
+              as.data.frame() %>%
+              rownames_as_column("Species") %>%
+              pivot_longer(!Species,names_to = "Sample")
+            
+            sig_mat$Stage = mobj_stg$sample_table[sig_mat$Sample,]$Stage
+        
+            sig_mat$Group = mobj_stg$sample_table[sig_mat$Sample,]$Group
+            
+            sig_mat = sig_mat %>%
+                dplyr::group_by(Species,Stage) %>%
+                dplyr::mutate(value = datawizard::winsorize(value,threshold=0.1)) %>%
+                dplyr::ungroup()
+            
+            plt = sig_mat |>
+                tidyplot(x = Group, y = value, color = Group) |> 
+                add_mean_dash() |> 
+                add_sem_errorbar() |> 
+                add_data_points_beeswarm() |> 
+                add_test_asterisks(hide_info = TRUE,hide.ns = F) |>  
+                add_boxplot() |> 
+                split_plot(by=Species,nrow = 5, ncol = 4) 
+            
+            plt |>
+            save_plot(filename = glue("{dout}/{stage}_lm_Preterm_Term_boxplot.pdf"),width = 10,height = 10,units = "in")
+            
+            plt |>
+            save_plot(filename = glue("{dout}/{stage}_lm_Preterm_Term_boxplot.png"),width = 10,height = 10,units = "in")
+          }
+          
+        ## Save DA results
+        writeExcelSheet(data = zicoseq_out,
+                        sheetName = glue("{stage}_Preterm_Term"),
+                        outputFilePath = glue("{dout}/{stage}_Preterm_DA.xlsx"))
+        
+        
+        cmp_res = list(
+          diff_combined = zicoseq_out, 
+          volcano = volcano, 
+          boxplot = plt,
+          relAbundance = relAbundance,
+          feature.dat = dat,
+          meta.dat =mobj_stg$sample_table,
+          mobj = mobj_stg,
+          
+          )
+    
+        diff_res[[stage]][[rank]] =  cmp_res
+       }
+    }
+    
+    return(diff_res)
+})
+```
+
+
+```{r}
+library(tidyverse)
+library(UpSetR)
+library(pheatmap)
+
+
+extract_all_da_species <- function(da_results, alpha = 0.1, logfc_cutoff = log2(2)) {
+  result <- list()
+  
+  for (tissue in names(da_results)) {
+    for (stage in names(da_results[[tissue]])) {
+      try({
+        df <- da_results[[tissue]][[stage]][["Species"]]$diff_combined
+        sig_species <- df %>%
+          filter(padj < alpha & abs(log2FC) >= logfc_cutoff) %>%
+          pull(Species) %>%
+          unique()
+        
+        name <- paste(tissue, stage, sep = "_")
+        result[[name]] <- sig_species
+      }, silent = TRUE)
+    }
+  }
+  return(result)
+}
+
+sig_species_list <- extract_all_da_species(MB_InfantMother_Preterm_diff_v2)
+
+
+
+all_species <- unique(unlist(sig_species_list))
+presence_matrix <- sapply(sig_species_list, function(species) all_species %in% species)
+rownames(presence_matrix) <- all_species
+upset(as.data.frame(presence_matrix + 0), sets = colnames(presence_matrix), order.by = "freq")
+```
+
+
+```{r fig.height=5, fig.width=5}
+overlap_matrix <- matrix(0, nrow = length(sig_species_list), ncol = length(sig_species_list),
+                         dimnames = list(names(sig_species_list), names(sig_species_list)))
+
+for (i in seq_along(sig_species_list)) {
+  for (j in seq_along(sig_species_list)) {
+    overlap_matrix[i, j] <- length(intersect(sig_species_list[[i]], sig_species_list[[j]]))
+  }
+}
+
+## keep on the rows the stool time points and on the columns the breast-milk time points
+overlap_matrix <- overlap_matrix[grep("^Stool_", rownames(overlap_matrix)), 
+                                  grep("^BreastMilk_", colnames(overlap_matrix))]
+
+
+pdf(glue("../data/BM_reAnalysis2/Analysis/BreastMilk/Preterm_Term_noCovar/DA_species_overlap_heatmap.pdf"), width = 5, height = 5)
+pheatmap(overlap_matrix, cluster_rows = FALSE, cluster_cols = FALSE, 
+         display_numbers = TRUE, 
+         main = "DA Species Overlap Between Tissue-Stage Pairs",
+         color = colorRampPalette(c("white", "red"))(100),
+         border_color = "black",number_color = "black",fontsize_number = 10
+         )
+dev.off()
+
+pheatmap(overlap_matrix, cluster_rows = FALSE, cluster_cols = FALSE, 
+         display_numbers = TRUE, 
+         main = "DA Species Overlap Between Tissue-Stage Pairs",
+         color = colorRampPalette(c("white", "red"))(100),
+         border_color = "black",number_color = "black",fontsize_number = 10
+         )
+```
+## get overlap data.fra,e
+
+```{r}
+overlap_df = tibble()
+
+for (i in 1:(length(sig_species_list)- 1)) {
+  stage1 = names(sig_species_list)[i]
+  
+  for (j in (i+1):length(sig_species_list)) {
+    
+    stage2 = names(sig_species_list)[j]
+    
+    ovp = intersect(sig_species_list[[i]], sig_species_list[[j]])
+    ovp = glue::glue_collapse(ovp, sep = ", ")
+    ovp = tibble(
+      Stage1 = stage1,
+      Stage2 = stage2,
+      nOvp = length(intersect(sig_species_list[[i]], sig_species_list[[j]])),
+      OvpSpecies = ovp
+    )
+    
+    overlap_df = bind_rows(overlap_df, ovp)
+  }
+}
+
+writeExcelSheet(data = overlap_df,
+                sheetName = "DA_species_overlap",
+                outputFilePath = "../data/BM_reAnalysis2/Analysis/BreastMilk/Preterm_Term_noCovar/DA_species_overlap.xlsx"
+                )
+```
+
+
+```{r fig.height=5, fig.width=10}
+library(UpSetR)
+
+# ---- Step 1: Assign colors to each set ----
+set_names <- names(sig_species_list)
+
+# BreastMilk in red gradient
+bm_sets <- grep("^BreastMilk_", set_names, value = TRUE)
+bm_colors <- colorRampPalette(c("pink", "red"))(length(bm_sets))
+
+# Stool in purple gradient
+stool_sets <- grep("^Stool_", set_names, value = TRUE)
+stool_colors <- colorRampPalette(c("lavender", "purple"))(length(stool_sets))
+
+# Combine in order of sig_species_list
+set_colors <- setNames(rep("gray", length(set_names)), set_names)
+set_colors[bm_sets] <- bm_colors
+set_colors[stool_sets] <- stool_colors
+
+# ---- Step 2: Plot UpSet with colored bars ----
+
+upset(
+  fromList(sig_species_list),
+  nsets = 100,
+  sets.bar.color = set_colors[set_names]
+)
+
+```
+
+
+```{r}
+breastmilk_stages <- grep("^BreastMilk_", names(sig_species_list), value = TRUE)
+stool_stages <- grep("^Stool_", names(sig_species_list), value = TRUE)
+
+# List shared species between each BreastMilk and Stool stage
+shared_species_table <- expand.grid(BreastMilk = breastmilk_stages, Stool = stool_stages) %>%
+  rowwise() %>%
+  mutate(
+    shared_species = list(intersect(sig_species_list[[BreastMilk]], sig_species_list[[Stool]])),
+    n_shared = length(shared_species)
+  )
+
+# Print matches
+print(shared_species_table %>% select(BreastMilk, Stool, n_shared))
+
+# Optionally save shared species
+write.csv(shared_species_table %>% unnest(shared_species), "shared_DA_species_BreastMilk_vs_Stool.csv", row.names = FALSE)
+
+```
+
+
+## Get differential analysis statistics
+
+```{r}
+qvalthreshold = 0.1
+fcthreshold = 2
+
+AllStats = tibble()
+
+for(stage in names(MB_InfantMother_Preterm_diff_v2$BreastMilk)){
+  
+
+  stage_sig_deg = MB_InfantMother_Preterm_diff_v2$BreastMilk[[stage]]$Species$diff_combined %>%
+    dplyr::filter(padj < qvalthreshold & abs(log2FC) >= log2(fcthreshold)) %>%
+    dplyr::summarise(Direction = sign(log2FC)) %>%
+    group_by(Direction) %>%
+    tally(name = "nDEG") %>%
+    dplyr::mutate(nDEG = nDEG * Direction) %>%
+    dplyr::mutate(Direction = ifelse(Direction == 1, "Up","Down")) %>%
+    dplyr::mutate(Stage = stage)
+  
+  
+  AllStats = rbind(AllStats, stage_sig_deg)
+  
+}
+
+AllStats$Stage   = factor(AllStats$Stage, levels =names(MB_InfantMother_Preterm_diff_v2$BreastMilk) %>% rev() )
+AllStats
+```
+
+```{r fig.height=3, fig.width=6}
+p = ggplot(AllStats , aes(x=nDEG, y=Stage,fill=Direction, label=abs(nDEG))) +
+  geom_bar(stat = 'identity',color="black",width = 0.8) +
+  geom_text(aes(x=0.5*nDEG, y=Stage,label=abs(nDEG)), color="white",size=5) +
+  geom_vline(xintercept = 0, color='black',linewidth=1) +
+  theme_scp() +
+  scale_fill_manual(values = c("#2196F3","red3")) +
+  ggtitle(glue("Number of differentially expressed species",subtitle = "FC>={fcthreshold} & P.val < {qvalthreshold}")) +
+  theme(
+    legend.key.size= unit(0.5, "cm"),
+    legend.title = element_text(face="italic"),
+    axis.title = element_text(face = "bold",size = 8),
+    axis.text.x = element_text(color = "black",angle = 90,hjust = 0.5,vjust = 0.5), 
+    axis.text.y = element_text(color = "black"),
+    plot.title = element_text(hjust = 0.5), 
+    plot.subtitle = element_text(hjust = 0.5,size = 10),
+    aspect.ratio = 0.4#,
+     #text = element_text(family = "sans")
+    )
+
+
+ggsave(filename = glue("../data/BM_reAnalysis2/Analysis/BreastMilk/Preterm_Term_noCovar//Species_nDEG_FC2_FDR{qvalthreshold}.pdf"), width = 6,height = 3)
+ggsave(filename = glue("../data/BM_reAnalysis2/Analysis/BreastMilk/Preterm_Term_noCovar/Species_nDEG_FC2_FDR{qvalthreshold}.png"), width = 6,height = 3)
+
+print(p)
+```
+
+## Get differential analysis statistics for stool
+
+```{r}
+qvalthreshold = 0.1
+fcthreshold = 2
+
+AllStats_stool = tibble()
+
+for(stage in names(MB_InfantMother_Preterm_diff_v2$Stool)){
+  
+
+  stage_sig_deg = MB_InfantMother_Preterm_diff_v2$Stool[[stage]]$Species$diff_combined %>%
+    dplyr::filter(padj < qvalthreshold & abs(log2FC) >= log2(fcthreshold)) %>%
+    dplyr::summarise(Direction = sign(log2FC)) %>%
+    group_by(Direction) %>%
+    tally(name = "nDEG") %>%
+    dplyr::mutate(nDEG = nDEG * Direction) %>%
+    dplyr::mutate(Direction = ifelse(Direction == 1, "Up","Down")) %>%
+    dplyr::mutate(Stage = stage)
+  
+  
+  AllStats_stool = rbind(AllStats_stool, stage_sig_deg)
+  
+}
+
+AllStats_stool$Stage   = factor(AllStats_stool$Stage, levels =names(MB_InfantMother_Preterm_diff_v2$Stool) %>% rev() )
+AllStats_stool
+```
+
+```{r fig.height=3, fig.width=6}
+p = ggplot(AllStats_stool , aes(x=nDEG, y=Stage,fill=Direction, label=abs(nDEG))) +
+  geom_bar(stat = 'identity',color="black",width = 0.8) +
+  geom_text(aes(x=0.5*nDEG, y=Stage,label=abs(nDEG)), color="white",size=5) +
+  geom_vline(xintercept = 0, color='black',linewidth=1) +
+  theme_scp() +
+  scale_fill_manual(values = c("#2196F3","red3")) +
+  ggtitle(glue("Number of differentially expressed species",subtitle = "FC>={fcthreshold} & P.val < {qvalthreshold}")) +
+  theme(
+    legend.key.size= unit(0.5, "cm"),
+    legend.title = element_text(face="italic"),
+    axis.title = element_text(face = "bold",size = 8),
+    axis.text.x = element_text(color = "black",angle = 90,hjust = 0.5,vjust = 0.5), 
+    axis.text.y = element_text(color = "black"),
+    plot.title = element_text(hjust = 0.5), 
+    plot.subtitle = element_text(hjust = 0.5,size = 10),
+    aspect.ratio = 0.4#,
+     #text = element_text(family = "sans")
+    )
+
+
+ggsave(filename = glue("../data/BM_reAnalysis2/Analysis/Stool/Preterm_Term_noCovar/Species_nDEG_FC2_FDR{qvalthreshold}.pdf"), width = 6,height = 3)
+ggsave(filename = glue("../data/BM_reAnalysis2/Analysis/Stool/Preterm_Term_noCovar/Species_nDEG_FC2_FDR{qvalthreshold}.png"), width = 6,height = 3)
+
+print(p)
+```
+
+## Run overall differential analysis
+
+```{r}
+MB_InfantMother_Preterm_diff_v2 = MB_InfantMother_mobj[3:4] %>%
+  imap(.f=function(res, tissue){
+    
+    cli::cli_h1(tissue)
+    
+    mobj = clone(res$mobj)
+    mobj$sample_table$Stage = droplevels(mobj$sample_table$Stage)
+    
+    mobj$sample_table = subset(mobj$sample_table, Group %in% c("Preterm","Term"))
+    mobj$sample_table$Group = factor(mobj$sample_table$Group, levels = c("Term","Preterm"))
+    
+    mobj$filter_pollution()$tidy_dataset()$filter_taxa()
+    
+    mobj = mobj$cal_abund()
+    
+    diff_res = list()
+    
+    for(rank in c("Genus","Species")){
+      
+      logger::log_info(rank)
+         
+     dout = glue("../data/BM_reAnalysis2/Analysis/Preterm_vs_Term_overall/{tissue}/{rank}")
+     fs::dir_create(dout)
+     
+     formula ="~Age +  Gravida + Parity"
+     tst_species <- trans_diff$new(dataset = mobj, 
+                                   method = "wilcox",
+                                   group = "Group",
+                                   #p_adjust_method ="none",
+                                   #formula = "Group", 
+                                   taxa_level = rank, 
+                                   transformation = "clr", 
+                                   remove_unknown  = FALSE,
+                                   alpha = 0.2,
+                                   filter_thres = 0.001)
+     
+      tst_species$res_diff = subset(tst_species$res_diff, Significance != "ns")
+      
+      
+      p = tst_species$plot_diff_bar() 
+      
+       
+      dat = mobj$taxa_abund[[rank]]
+            
+      rownames(dat) = switch(rank,
+                           "Species" = gsub(".*\\|s__", "s__", rownames(dat)),
+                           "Genus" = gsub(".*\\|g__", "g__", rownames(dat)),
+                           "Phylum" = gsub(".*\\|p__", "p__", rownames(dat)))
+      dat = data.matrix(dat)
+      
+      rs = rowSums(dat>0)
+      dat = dat[rs>=5,]
+      
+      prev = 0.01
+      
+      if(tissue == "Stool"){
+        prev = 0.01
+      }
+   
+      zicoseq.diff <- GUniFrac::ZicoSeq(feature.dat = dat,
+                              meta.dat =mobj$sample_table,
+                              feature.dat.type = "proportion",
+                              grp.name = "Group",
+                              #adj.name = c("Age","Gravida","Parity"),
+                              strata = "Stage" ,
+                              prev.filter = prev,
+                              perm.no = 999,
+                              excl.pct = 0.2,
+                              outlier.pct = 0.01
+      )
+      
+      
+      relAbundance = zicoseq.diff$feature.dat
+      abund.df = reshape2::melt(relAbundance)
+      colnames(abund.df) = c(rank,"SampleID","value")
+      
+      abund.df = cbind(abund.df,mobj$sample_table[abund.df$SampleID,c("Group"),drop=FALSE])
+        
+      case ="Preterm"
+      control="Term"
+    
+    
+      log2FC = abund.df %>%
+        group_by(!!sym(rank), Group) %>%
+        summarise(mean_value = mean(value,na.rm = TRUE) ) %>%
+        spread(Group, mean_value) %>%
+        mutate(log2FC = log2((!!sym(case)+1e-5)/ (!!sym(control) + 1e-5))) %>%
+        arrange(-log2FC)
+      
+      zicoseq_out = tibble(taxa = names(zicoseq.diff$p.raw),
+                 pvalue = zicoseq.diff$p.raw,
+                 padj = zicoseq.diff$p.adj.fdr[names(zicoseq.diff$p.raw)],
+                 var.explained =  zicoseq.diff$R2[names(zicoseq.diff$p.raw),1]
+      )
+          
+      colnames(zicoseq_out)[1] = rank
+      zicoseq_out= dplyr::full_join(zicoseq_out,log2FC) 
+      
+      zicoseq_out = as.data.frame(zicoseq_out)
+      rownames(zicoseq_out) = zicoseq_out[[rank]]
+      
+      zicoseq_out$padj = zicoseq_out$pvalue
+      
+      volcano = plotthis::VolcanoPlot(zicoseq_out,x = "log2FC",y="padj",nlabel = 20,x_cutoff = 1,y_cutoff = 0.05)
+      
+      ggsave(filename = glue("{dout}/Preterm_Term_volcano.pdf"),width = 6,height = 8)
+      ggsave(filename = glue("{dout}/Preterm_Term_volcano.png"),width = 6,height = 8)
+          
+      
+      sobj =buildSobj(counts_matrix = log1p(100 * dat),
+                                   ntop = 50,
+                                   npcs = 20,
+                                   norm_method = NA,
+                                   metadata = mobj$sample_table) 
+      
+      sobj = RunDEtest(sobj, 
+                     group_by = "Group", 
+                     fc.threshold = 1, 
+                     only.pos = FALSE, 
+                     test.use = 'wilcox', 
+                     p.adjust.method = "BH",
+                     group1 = "Preterm",
+                     group2 = "Term")
+      
+      
+      de_res =  sobj@tools$DEtest_custom$AllMarkers_wilcox
+      de_res[[rank]] = gsub("-","_", de_res$gene)
+      
+      # de_res_sig = subset(de_res, abs(avg_log2FC)>=1  & p_val < 0.05)
+      # plotthis::SplitBarPlot(data = de_res_sig, x="avg_log2FC", y="gene")
+      
+      zicoseq_out_sig = subset(zicoseq_out, abs(log2FC) >=1 & padj < 0.05)
+      plt = plotthis::SplitBarPlot(data = zicoseq_out_sig, x="log2FC", y=rank,aspec)
+      
+      ggsave(filename = glue("{dout}/Preterm_Term_FCplot.pdf"),width = 10,height = 20, plot=plt)
+      ggsave(filename = glue("{dout}/Preterm_Term_FCplot.png"),width = 10,height = 20, plot=plt)
+      
+      
+      
+      
+      sigSpecies = subset(zicoseq_out, padj < 0.05 & abs(log2FC) >=1)
+      sigSpecies = dplyr::left_join(sigSpecies,de_res, by = rank)
+      
+      sigSpecies = subset(sigSpecies, !is.na(avg_log2FC))
+      sigSpecies = subset(sigSpecies, ( avg_log2FC >= 1 & log2FC >= 1) | (avg_log2FC <= -1 & log2FC <= -1))
+      
+      sigSpecies = sigSpecies %>% arrange( - log2FC * avg_log2FC)
+      
+      
+      if(nrow(sigSpecies)>0){            
+        
+        
+        # mobj2 = clone(mobj)
+        # 
+        # mobj2$tax_table = subset(mobj2$tax_table, Species %in% sigSpecies$Species)
+        # mobj2$tidy_dataset()
+        
+        
+#         t1 <- trans_abund$new(dataset = mobj2, taxrank = "Species", ntaxa = )
+# t1$plot_box(group = "Group", xtext_angle = 30)
+        
+        
+        sig_mat = dat[sigSpecies[[rank]], ,drop=FALSE] %>%
+          as.data.frame() %>%
+          rownames_as_column("Species") %>%
+          pivot_longer(!Species,names_to = "Sample")
+        
+        sig_mat$Stage = mobj$sample_table[sig_mat$Sample,]$Stage
+    
+        sig_mat$Group = mobj$sample_table[sig_mat$Sample,]$Group
+        
+        sig_mat = sig_mat %>%
+            dplyr::group_by(Species,Group) %>%
+            dplyr::mutate(value = datawizard::winsorize(value,threshold=0.1)) %>%
+            dplyr::ungroup()
+        
+        #sig_mat2 = subset(sig_mat, Species %in% de_res_sig$Species)
+        
+        plt = sig_mat |>
+            tidyplot(x = Group, y = value, color = Group) |> 
+            add_mean_dash() |> 
+            add_sem_errorbar() |> 
+            add_data_points_beeswarm() |> 
+            add_test_asterisks(hide_info = TRUE,hide.ns = F) |>  
+            add_boxplot() |> 
+            split_plot(by=Species,ncol = 5,nrow = 5) 
+        
+        plt |>
+        save_plot(filename = glue("{dout}/{stage}_Preterm_Term_boxplot.pdf"),width = 10,height = 10,units = "in")
+        
+        plt |>
+        save_plot(filename = glue("{dout}/{stage}_Preterm_Term_boxplot.png"),width = 10,height = 10,units = "in")
+      }
+          
+      ## Save DA results
+      writeExcelSheet(data = zicoseq_out,
+                      sheetName = glue("{stage}_Preterm_Term"),
+                      outputFilePath = glue("{dout}/{stage}_Preterm_DA.xlsx"))
+      
+      
+      cmp_res = list(
+        diff_combined = zicoseq_out, 
+        volcano = volcano, 
+        boxplot = plt,
+        relAbundance = relAbundance,
+        feature.dat = dat,
+        meta.dat =mobj$sample_table,
+        mobj = mobj
+        )
+  
+      diff_res[[rank]] =  cmp_res
+    }
+    
+    diff_res
+  
+  })
+```
+
+
+
+```{r}
+readr::write_rds(MB_InfantMother_Preterm_diff_v2, file = glue("../data/BM_reAnalysis2/Analysis/Preterm_vs_Term_overall/MB_InfantMother_Preterm_diff_v2.rds"))
+```
+
+
+## Run differential analysis focusing only on T0 , T1
+
+```{r fig.height=6, fig.width=10}
+MB_InfantMother_Preterm_diff_v3 = MB_InfantMother_mobj[4] %>%
+  imap(.f=function(res, tissue){
+    
+    cli::cli_h1(tissue)
+    
+    
+    for(stool_stage in c("T0","T1","T2","T3")){
+      
+      cli::cli_h2(stool_stage)
+      mother_stage = switch (stool_stage,
+        "T0" = c("Colostrum","Transitional"),
+        "T1" = c("Colostrum","Transitional"),
+        "T2" = c("Transitional","Mature"),
+        "T3" = c("Mature")
+      )
+      
+      mobj = clone(res$mobj)    
+    
+      mobj$sample_table = subset(mobj$sample_table, Group %in% c("Preterm","Term"))
+      mobj$sample_table = subset(mobj$sample_table, Stage %in% stool_stage)
+      mobj$sample_table$Stage = droplevels(mobj$sample_table$Stage)
+      
+      mobj$sample_table$Group = factor(mobj$sample_table$Group, levels = c("Term","Preterm"))    
+
+      mobj$sample_table$nReads = colSums(mobj$otu_table[,rownames(mobj$sample_table)])
+      mobj$sample_table = subset(mobj$sample_table, nReads >=1000)
+      
+      ## keep only samples that have diads
+      mpse = MB_mpse_objs$Combined[, colData(MB_mpse_objs$Combined)$Group %in% c("Preterm","Term")]
+      mpse = mpse[, colData(mpse)$Stage %in% c(stool_stage,mother_stage)]
+      mpse$MotherID = mpse$MSPCode
+  
+       cs = colSums(assay(mpse))
+       mpse = mpse[,cs>=1000]
+       mpse = mpse[, colData(mpse)$SampleType %in% c("Stool","Clean")]
+  
+       mpse_source  = list(
+          Mother = mpse[, colData(mpse)$Source == "Mother"],
+          Infant = mpse[, colData(mpse)$Source == "Infant"]
+          )
+          
+          
+       isDiad = intersect(mpse_source[[1]]$MotherID , mpse_source[[2]]$MotherID)
+       cli::cli_alert_success("We have {.val {length(isDiad)}} diads for group {grp}")
+  
+       ## Get the list of species shared by diads
+       mpse <- mpse[, colData(mpse)$MotherID %in% isDiad]
+       ps <- as.phyloseq(mpse)
+       mobj2 <- phyloseq2meco(ps)$filter_pollution()$tidy_dataset()$filter_taxa()$
+        cal_abund()
+      
+      species_abund <- mobj2$taxa_abund$Species
+      shared_species <- tibble()
+      
+      for (diad in diads) {
+      
+        samples_mother <- mobj2$sample_table %>%
+          filter(MotherID == diad, Source == "Mother") %>%
+          rownames()
+    
+        samples_infant <- mobj2$sample_table %>%
+          filter(MotherID == diad, Source == "Infant" ) %>%
+          rownames()
+    
+        if (length(samples_mother) == 0 || length(samples_infant) == 0) next
+    
+        species_mother <- rownames(species_abund)[rowSums(species_abund[, samples_mother, drop = FALSE] > 0) > 0]
+        species_infant <- rownames(species_abund)[rowSums(species_abund[, samples_infant, drop = FALSE] > 0) > 0]
+    
+        overlap <- intersect(species_mother, species_infant)
+        shared_species <- bind_rows(shared_species, tibble(
+          Diad = diad,
+          SharedSpecies = overlap        
+        ))
+      }
+  
+  
+      mobj$sample_table = subset(mobj$sample_table, MSPCode %in% isDiad)
+  
+      mobj$filter_pollution()$tidy_dataset()$filter_taxa()
+      
+      mobj = mobj$cal_abund()
+  
+      diff_res = list()
+      for(rank in c("Species")){
+        
+        logger::log_info(rank)
+        dout = glue("../data/BM_reAnalysis2/Analysis/Preterm_vs_Term/{stool_stage}/{tissue}/{rank}")
+        fs::dir_create(dout)
+        normalizePath(dout)
+      
+        dat = mobj$taxa_abund[[rank]]
+            
+        rownames(dat) = switch(rank,
+                             "Species" = gsub(".*\\|s__", "s__", rownames(dat)),
+                             "Genus" = gsub(".*\\|g__", "g__", rownames(dat)),
+                             "Phylum" = gsub(".*\\|p__", "p__", rownames(dat)))
+        dat = data.matrix(dat)
+        
+        rs = rowSums(dat>0)
+        dat = dat[rs>=5,]
+        
+        prev = 0.01
+        
+        if(tissue == "Stool"){
+          prev = 0.01
+        }
+     
+        zicoseq.diff <- GUniFrac::ZicoSeq(feature.dat = dat,
+                                meta.dat =mobj$sample_table,
+                                feature.dat.type = "proportion",
+                                grp.name = "Group",
+                                #adj.name = c("Age","Gravida","Parity"),
+                                strata = "Stage" ,
+                                prev.filter = prev,
+                                perm.no = 999,
+                                excl.pct = 0.2,
+                                outlier.pct = 0.01
+        )
+        
+        
+        relAbundance = zicoseq.diff$feature.dat
+        abund.df = reshape2::melt(relAbundance)
+        colnames(abund.df) = c(rank,"SampleID","value")
+        
+        abund.df = cbind(abund.df,mobj$sample_table[abund.df$SampleID,c("Group"),drop=FALSE])
+          
+        case ="Preterm"
+        control="Term"
+      
+      
+        log2FC = abund.df %>%
+          group_by(!!sym(rank), Group) %>%
+          summarise(mean_value = mean(value,na.rm = TRUE) ) %>%
+          spread(Group, mean_value) %>%
+          mutate(log2FC = log2((!!sym(case)+1e-5)/ (!!sym(control) + 1e-5))) %>%
+          arrange(-log2FC)
+        
+        zicoseq_out = tibble(taxa = names(zicoseq.diff$p.raw),
+                   pvalue = zicoseq.diff$p.raw,
+                   padj = zicoseq.diff$p.adj.fdr[names(zicoseq.diff$p.raw)],
+                   var.explained =  zicoseq.diff$R2[names(zicoseq.diff$p.raw),1]
+        )
+            
+        colnames(zicoseq_out)[1] = rank
+        zicoseq_out= dplyr::full_join(zicoseq_out,log2FC) 
+        
+        zicoseq_out = as.data.frame(zicoseq_out)
+        rownames(zicoseq_out) = zicoseq_out[[rank]]
+        
+        zicoseq_out$padj = zicoseq_out$pvalue
+        
+        volcano = plotthis::VolcanoPlot(zicoseq_out,x = "log2FC",y="padj",nlabel = 20,x_cutoff = 1,y_cutoff = 0.05)
+      
+        ggsave(filename = glue("{dout}/Preterm_Term_volcano.pdf"),width = 6,height = 8)
+        ggsave(filename = glue("{dout}/Preterm_Term_volcano.png"),width = 6,height = 8)
+        
+        zicoseq_out2 = zicoseq_out
+        zicoseq_out2$Species = gsub("[kpcofgs]__","", zicoseq_out2$Species)
+        tmp = merge(zicoseq_out2, stool_sharing_byStage[[stool_stage]],by="Species")
+        
+        tmp$log2FC = tmp$log2FC.x * tmp$log2FC.y
+        tmp$Group = ifelse(sign(tmp$log2FC)>0,"Correlated","Anti-correlated")
+        
+        tmp_sig = subset(tmp,padj < 0.1 )
+        tmp_others = subset(tmp, !Species %in% tmp_sig$Species)
+        
+        p = ggplot(tmp, aes(x=log2FC.x,y=log2FC.y,colour=Group)) + 
+            geom_point(size = 4) + 
+            geom_point(size = 4,data = tmp_sig, colour = "#DCB0F2" ) + 
+            geom_point(size = 4,data = tmp_sig, shape=21, colour = "black") + 
+            #geom_abline(slope = 1,intercept = 0) + 
+            geom_hline(yintercept = 0) + 
+            geom_vline(xintercept = 0) + 
+            scale_color_bluebrown() + 
+            ggrepel::geom_text_repel(aes(label=Species)) +  
+            xlab("DA change (Preterm/Term)") + 
+            ylab("% Sharing change (Preterm/Term)")  + 
+            ggtitle(stool_stage) + 
+            theme_scp() +
+            theme(plot.title = element_text(hjust = 0.5)) 
+        
+        ggsave(filename = glue("{dout}/{stool_stage}_Preterm_vs_Term_DA_vs_Sharing.pdf"),width = 10,height = 6,plot = p)
+        ggsave(filename = glue("{dout}/{stool_stage}_Preterm_vs_Term_DA_vs_Sharing.png"),width = 10,height = 6,plot = p)
+        
+        writeExcelSheet(tmp,outputFilePath = glue("{dout}/{stool_stage}_Preterm_vs_Term_DA_vs_Sharing.xlsx"),
+                        sheetName = stool_stage)
+        
+        
+        sobj =buildSobj(counts_matrix = log1p(100 * dat),
+                                   ntop = 50,
+                                   npcs = 20,
+                                   norm_method = NA,
+                                   metadata = mobj$sample_table) 
+
+        sobj2 =  AggregateExpression(sobj, 
+                                      assays = "RNA", 
+                                     return.seurat = T, 
+                                     group.by = c("MSPCode"))
+  
+         sobj2[['RNA']] = as(sobj2[['RNA']],"Assay")
+  
+  
+        pos = match(sobj2$MSPCode, mobj$sample_table$MSPCode)
+        sobj2$Group = mobj$sample_table$Group[pos]
+                              
+  
+        
+        sobj2 = RunDEtest(sobj2, 
+                       group_by = "Group", 
+                       fc.threshold = 1, 
+                       only.pos = FALSE, 
+                       test.use = 'wilcox', 
+                       p.adjust.method = "BH",
+                       group1 = "Preterm",
+                       group2 = "Term")
+        
+        
+        de_res =  sobj2@tools$DEtest_custom$AllMarkers_wilcox
+        de_res[[rank]] = gsub("-","_", de_res$gene)
+        
+        # de_res_sig = subset(de_res, abs(avg_log2FC)>=1  & p_val < 0.05)
+        # plotthis::SplitBarPlot(data = de_res_sig, x="avg_log2FC", y="gene")
+        
+        
+        zicoseq_out_sig = subset(zicoseq_out, abs(log2FC) >=1 & padj < 0.1)
+        
+        zicoseq_out_sig$Species = gsub("[kpcofgs]__","", zicoseq_out_sig$Species)
+        
+        plt = plotthis::SplitBarPlot(data = zicoseq_out_sig, x="log2FC", y=rank,aspec)
+        
+        ggsave(filename = glue("{dout}/{stool_stage}_Preterm_Term_FCplot.pdf"),width = 10,height = 20, plot=plt)
+        ggsave(filename = glue("{dout}/{stool_stage}_Preterm_Term_FCplot.png"),width = 10,height = 20, plot=plt)
+        
+        
+        sigSpecies = subset(zicoseq_out, padj < 0.1 & abs(log2FC) >=1)
+        sigSpecies = dplyr::left_join(sigSpecies,de_res, by = rank)
+        
+        #sigSpecies = subset(sigSpecies, !is.na(avg_log2FC))
+        #sigSpecies = subset(sigSpecies, ( avg_log2FC >= 1 & log2FC >= 1) | (avg_log2FC <= -1 & log2FC <= -1))
+        
+        sigSpecies = sigSpecies %>% arrange( - log2FC * avg_log2FC)
+        
+        if(nrow(sigSpecies)>0){            
+        
+          sig_mat = dat[sigSpecies[[rank]], ,drop=FALSE] %>%
+            as.data.frame() %>%
+            rownames_as_column("Species") %>%
+            pivot_longer(!Species,names_to = "Sample")
+          
+          sig_mat$Stage = mobj$sample_table[sig_mat$Sample,]$Stage
+      
+          sig_mat$Group = mobj$sample_table[sig_mat$Sample,]$Group
+          
+          sig_mat = sig_mat %>%
+              dplyr::group_by(Species,Group) %>%
+              dplyr::mutate(value = datawizard::winsorize(value,threshold=0.1)) %>%
+              dplyr::ungroup()
+          
+          #sig_mat2 = subset(sig_mat, Species %in% de_res_sig$Species)
+          
+          plt = sig_mat |>
+              tidyplot(x = Group, y = value, color = Group) |> 
+              add_mean_dash() |> 
+              add_sem_errorbar() |> 
+              add_data_points_beeswarm() |> 
+              add_test_asterisks(hide_info = TRUE,hide.ns = F) |>  
+              add_boxplot() |> 
+              split_plot(by=Species,ncol = 5,nrow = 5) 
+          
+          plt |>
+          save_plot(filename = glue("{dout}/{stool_stage}_Preterm_Term_boxplot.pdf"),width = 10,height = 10,units = "in")
+          
+          plt |>
+          save_plot(filename = glue("{dout}/{stool_stage}_Preterm_Term_boxplot.png"),width = 10,height = 10,units = "in")
+        }
+          
+      ## Save DA results
+      writeExcelSheet(data = zicoseq_out,
+                      sheetName = glue("{stool_stage}_Preterm_Term"),
+                      outputFilePath = glue("{dout}/{stool_stage}_Preterm_DA.xlsx"))
+      
+      
+      cmp_res = list(
+        diff_combined = zicoseq_out, 
+        volcano = volcano, 
+        boxplot = plt,
+        relAbundance = relAbundance,
+        feature.dat = dat,
+        meta.dat =mobj$sample_table,
+        mobj = mobj
+        )
+  
+      diff_res[[stool_stage]] =  cmp_res
+      }
+        
+    } ## Stage
+    
+    return(diff_res)
+  })
+```
+
+
+################################################# GDM analysis ##################################
+
+## Run differential abundance by GDM vs GDMControl
+
+```{r fig.height=8, fig.width=6}
+require(GUniFrac)
+
+
+
+MB_InfantMother_GDM_diff_v2 = MB_InfantMother_mobj[3:4] %>%
+  imap(.f=function(res, tissue){
+    
+    cli::cli_h1(tissue)
+    
+    mobj = clone(res$mobj)
+    mobj$sample_table$Stage = droplevels(mobj$sample_table$Stage)
+    mobj$sample_table$Group = gsub("\\s+","",mobj$sample_table$Group)
+    
+    mobj$sample_table = subset(mobj$sample_table, Group %in% c("GDM","GDMControl"))
+    mobj$filter_pollution()$tidy_dataset()$filter_taxa()
+    
+    
+    mobj = mobj$cal_abund()
+  
+    ## Get differential species by Stage
+    
+    diff_res = list()
+    
+    for(stage in levels(mobj$sample_table$Stage)){
+    
+       glue("../data/BM_reAnalysis2/Analysis/{tissue}/GDM_GDMControl_noCovar/{stage}")
+       mobj_stg = clone(mobj)
+       mobj_stg$sample_table = subset(mobj_stg$sample_table, Stage == stage )
+       
+       cs =colSums(mobj_stg$otu_table)
+       # keep only samples with at least 4000 reads
+       tokeep = colnames(mobj_stg$otu_table)[cs>=1000]
+       
+       mobj_stg$sample_table = mobj_stg$sample_table[tokeep,]
+       
+       mobj_stg$filter_pollution()$tidy_dataset()$filter_taxa()
+       
+       mobj_stg$sample_table$Group = factor(mobj_stg$sample_table$Group, levels = c("GDMControl","GDM")) 
+       mobj_stg = mobj_stg$cal_abund()
+       
+       tmp = trans_norm$new(dataset = mobj_stg)
+       # rarefaction
+       mt_rarefied <- tmp$norm(method = "rarefy", sample.size = min(colSums(mobj_stg$otu_table)))
+       mt_rarefied$cal_betadiv(unifrac = TRUE,method = "bray")
+       
+    
+       diff_res[[stage]] = list()
+       
+       for(rank in c("Genus","Species")){
+         
+         logger::log_info(rank)
+         
+         dout = glue("../data/BM_reAnalysis2/Analysis/{tissue}/GDM_GDMControl_noCovar/{stage}/{rank}")
+         fs::dir_create(dout)
+         formula ="~Age +  Gravida + Parity"
+         tst_species <- trans_diff$new(dataset = mobj_stg, 
+                                       method = "wilcox",
+                                       group = "Group",
+                                       p_adjust_method ="none",
+                                       formula = "Group", 
+                                       taxa_level = rank, 
+                                       transformation = "clr", 
+                                       remove_unknown  = FALSE,
+                                       alpha = 0.2,
+                                       filter_thres = 0.001)
+         
+         
+         dat = mobj_stg$taxa_abund[[rank]]
+            
+          rownames(dat) = switch(rank,
+                               "Species" = gsub(".*\\|s__", "s__", rownames(dat)),
+                               "Genus" = gsub(".*\\|g__", "g__", rownames(dat)),
+                               "Phylum" = gsub(".*\\|p__", "p__", rownames(dat)))
+          dat = data.matrix(dat)
+          
+          rs = rowSums(dat>0)
+          dat = dat[rs>3,]
+          
+          prev = 0.01
+          
+          if(tissue == "Stool"){
+            prev = 0.01
+          }
+       
+          zicoseq.diff <- GUniFrac::ZicoSeq(feature.dat = dat,
+                                  meta.dat =mobj_stg$sample_table,
+                                  feature.dat.type = "proportion",
+                                  grp.name = "Group",
+                                  #adj.name = c("Age","Gravida","Parity"),
+                                  strata = NULL ,
+                                  prev.filter = prev,
+                                  perm.no = 999,
+                                  excl.pct = 0.2,
+                                  outlier.pct = 0.03
+          )
+          
+          ## TODO: Do wilcoxon
+          
+          relAbundance = zicoseq.diff$feature.dat
+          abund.df = reshape2::melt(relAbundance)
+          colnames(abund.df) = c(rank,"SampleID","value")
+          abund.df = cbind(abund.df,mobj_stg$sample_table[abund.df$SampleID,c("Group"),drop=FALSE])
+        
+          case ="GDM"
+          control="GDMControl"
+        
+        
+          log2FC = abund.df %>%
+            group_by(!!sym(rank), Group) %>%
+            summarise(mean_value = mean(value,na.rm = TRUE) ) %>%
+            spread(Group, mean_value) %>%
+            mutate(log2FC = log2((!!sym(case)+1e-5)/ (!!sym(control) + 1e-5))) %>%
+            arrange(-log2FC)
+          
+          zicoseq_out = tibble(taxa = names(zicoseq.diff$p.raw),
+                     pvalue = zicoseq.diff$p.raw,
+                     padj = zicoseq.diff$p.adj.fdr[names(zicoseq.diff$p.raw)],
+                     var.explained =  zicoseq.diff$R2[names(zicoseq.diff$p.raw),1]
+          )
+          
+          colnames(zicoseq_out)[1] = rank
+          zicoseq_out= dplyr::full_join(zicoseq_out,log2FC) 
+          
+          zicoseq_out = as.data.frame(zicoseq_out)
+          rownames(zicoseq_out) = zicoseq_out[[rank]]
+          
+          zicoseq_out$padj = zicoseq_out$pvalue
+          
+          volcano = plotthis::VolcanoPlot(zicoseq_out,x = "log2FC",y="padj",nlabel = 10,x_cutoff = 1,y_cutoff = 0.05)
+          
+          ggsave(filename = glue("{dout}/{stage}_GDM_GDMControl_volcano.pdf"),width = 6,height = 8)
+          ggsave(filename = glue("{dout}/{stage}_GDM_GDMControl_volcano.png"),width = 6,height = 8)
+          
+          
+          sigSpecies = subset(zicoseq_out, padj < 0.05 & abs(log2FC) >=1 & (GDMControl >= 1e-3 | GDM >=1e-3))
+          
+          if(nrow(sigSpecies)>0){            
+            sig_mat = dat[sigSpecies[[rank]], ,drop=FALSE] %>%
+              as.data.frame() %>%
+              rownames_as_column("Species") %>%
+              pivot_longer(!Species,names_to = "Sample")
+            
+            sig_mat$Stage = mobj_stg$sample_table[sig_mat$Sample,]$Stage
+        
+            sig_mat$Group = mobj_stg$sample_table[sig_mat$Sample,]$Group
+            
+            sig_mat = sig_mat %>%
+                dplyr::group_by(Species,Stage) %>%
+                dplyr::mutate(value = datawizard::winsorize(value,threshold=0.1)) %>%
+                dplyr::ungroup()
+            
+            plt = sig_mat |>
+                tidyplot(x = Group, y = value, color = Group) |> 
+                add_mean_dash() |> 
+                add_sem_errorbar() |> 
+                add_data_points_beeswarm() |> 
+                add_test_asterisks(hide_info = TRUE,hide.ns = F) |>  
+                add_boxplot() |> 
+                split_plot(by=Species) 
+            
+            plt |>
+            save_plot(filename = glue("{dout}/{stage}_GDM_GDMControl_boxplot.pdf"),width = 15,height = 15,units = "in")
+            
+            plt |>
+            save_plot(filename = glue("{dout}/{stage}_GDM_GDMControl_boxplot.png"),width = 15,height = 15,units = "in")
+          }
+          
+          
+          sigSpecies2 = subset(tst_species$res_diff, Significance != "ns")
+          sigSpecies2[[rank]] = switch(rank,
+                                       "Species" = gsub(".*\\|s__", "s__", sigSpecies2$Taxa), 
+                                       "Genus" = gsub(".*\\|g__", "g__", sigSpecies2$Taxa))
+          
+          sigSpecies2 = sigSpecies2[ sigSpecies2[[rank]] %in% rownames(dat),] 
+          
+          sigSpecies2= dplyr::left_join(sigSpecies2,log2FC) 
+          
+          sigSpecies2 = filter(sigSpecies2, abs(log2FC)>=1)
+          
+          
+          if(nrow(sigSpecies2)>0){    
+            
+            sig_mat = dat[unique(sigSpecies2[[rank]]), ,drop=FALSE] %>%
+              as.data.frame() %>%
+              rownames_as_column("Species") %>%
+              pivot_longer(!Species,names_to = "Sample")
+            
+            sig_mat$Stage = mobj_stg$sample_table[sig_mat$Sample,]$Stage
+        
+            sig_mat$Group = mobj_stg$sample_table[sig_mat$Sample,]$Group
+            
+            sig_mat = sig_mat %>%
+                dplyr::group_by(Species,Stage) %>%
+                dplyr::mutate(value = datawizard::winsorize(value,threshold=0.1)) %>%
+                dplyr::ungroup()
+            
+            plt = sig_mat |>
+                tidyplot(x = Group, y = value, color = Group) |> 
+                add_mean_dash() |> 
+                add_sem_errorbar() |> 
+                add_data_points_beeswarm() |> 
+                add_test_asterisks(hide_info = TRUE,hide.ns = F) |>  
+                add_boxplot() |> 
+                split_plot(by=Species) 
+            
+            plt |>
+            save_plot(filename = glue("{dout}/{stage}_lm_GDM_GDMControl_boxplot.pdf"),width = 15,height = 15,units = "in")
+            
+            plt |>
+            save_plot(filename = glue("{dout}/{stage}_lm_GDM_GDMControl_boxplot.png"),width = 15,height = 15,units = "in")
+          }
+          
+        ## Save DA results
+        writeExcelSheet(data = zicoseq_out,
+                        sheetName = glue("{stage}_GDM_GDMControl"),
+                        outputFilePath = glue("{dout}/{stage}_GDM_DA.xlsx"))
+        
+        
+        cmp_res = list(
+          diff_combined = zicoseq_out, 
+          volcano = volcano, 
+          boxplot = plt,
+          relAbundance = relAbundance,
+          feature.dat = dat,
+          meta.dat =mobj_stg$sample_table,
+          mobj = mobj_stg
+          )
+    
+        diff_res[[stage]][[rank]] =  cmp_res
+       }
+    }
+    
+    return(diff_res)
+})
+```
+
+
+# Get differential analysis statistics
+
+```{r}
+qvalthreshold = 0.1
+fcthreshold = 2
+
+AllStats = tibble()
+
+for(stage in names(MB_InfantMother_GDM_diff_v2$BreastMilk)){
+  
+
+  stage_sig_deg = MB_InfantMother_GDM_diff_v2$BreastMilk[[stage]]$Species$diff_combined %>%
+    dplyr::filter(padj < qvalthreshold & abs(log2FC) >= log2(fcthreshold) & (GDMControl >= 1e-3 | GDM >=1e-3)) %>%
+    dplyr::summarise(Direction = sign(log2FC)) %>%
+    group_by(Direction) %>%
+    tally(name = "nDEG") %>%
+    dplyr::mutate(nDEG = nDEG * Direction) %>%
+    dplyr::mutate(Direction = ifelse(Direction == 1, "Up","Down")) %>%
+    dplyr::mutate(Stage = stage)
+  
+  
+  AllStats = rbind(AllStats, stage_sig_deg)
+  
+}
+
+AllStats$Stage   = factor(AllStats$Stage, levels =names(MB_InfantMother_GDM_diff_v2$BreastMilk) %>% rev() )
+AllStats
+```
+
+```{r fig.height=3, fig.width=6}
+p = ggplot(AllStats , aes(x=nDEG, y=Stage,fill=Direction, label=abs(nDEG))) +
+  geom_bar(stat = 'identity',color="black",width = 0.8) +
+  geom_text(aes(x=0.5*nDEG, y=Stage,label=abs(nDEG)), color="white",size=5) +
+  geom_vline(xintercept = 0, color='black',linewidth=1) +
+  theme_scp() +
+  scale_fill_manual(values = c("#2196F3","red3")) +
+  ggtitle(glue("Number of differentially expressed species",subtitle = "FC>={fcthreshold} & P.val < {qvalthreshold}")) +
+  theme(
+    legend.key.size= unit(0.5, "cm"),
+    legend.title = element_text(face="italic"),
+    axis.title = element_text(face = "bold",size = 8),
+    axis.text.x = element_text(color = "black",angle = 90,hjust = 0.5,vjust = 0.5), 
+    axis.text.y = element_text(color = "black"),
+    plot.title = element_text(hjust = 0.5), 
+    plot.subtitle = element_text(hjust = 0.5,size = 10),
+    aspect.ratio = 0.4#,
+     #text = element_text(family = "sans")
+    )
+
+
+ggsave(filename = glue("../data/BM_reAnalysis2/Analysis/BreastMilk/GDM_GDMControl_noCovar//Species_nDEG_FC2_FDR{qvalthreshold}.pdf"), width = 6,height = 3)
+ggsave(filename = glue("../data/BM_reAnalysis2/Analysis/BreastMilk/GDM_GDMControl_noCovar/Species_nDEG_FC2_FDR{qvalthreshold}.png"), width = 6,height = 3)
+
+print(p)
+```
+
+## Get differential analysis statistics for stool
+
+```{r}
+qvalthreshold = 0.1
+fcthreshold = 2
+
+AllStats_stool = tibble()
+
+for(stage in names(MB_InfantMother_GDM_diff_v2$Stool)){
+  
+
+  stage_sig_deg = MB_InfantMother_GDM_diff_v2$Stool[[stage]]$Species$diff_combined %>%
+    dplyr::filter(padj < qvalthreshold & abs(log2FC) >= log2(fcthreshold) & (GDMControl >= 1e-3 | GDM >=1e-3)) %>%
+    dplyr::summarise(Direction = sign(log2FC)) %>%
+    group_by(Direction) %>%
+    tally(name = "nDEG") %>%
+    dplyr::mutate(nDEG = nDEG * Direction) %>%
+    dplyr::mutate(Direction = ifelse(Direction == 1, "Up","Down")) %>%
+    dplyr::mutate(Stage = stage)
+  
+  
+  AllStats_stool = rbind(AllStats_stool, stage_sig_deg)
+  
+}
+
+AllStats_stool$Stage   = factor(AllStats_stool$Stage, levels =names(MB_InfantMother_GDM_diff_v2$Stool) %>% rev() )
+AllStats_stool
+```
+
+```{r fig.height=3, fig.width=6}
+p = ggplot(AllStats_stool , aes(x=nDEG, y=Stage,fill=Direction, label=abs(nDEG))) +
+  geom_bar(stat = 'identity',color="black",width = 0.8) +
+  geom_text(aes(x=0.5*nDEG, y=Stage,label=abs(nDEG)), color="white",size=5) +
+  geom_vline(xintercept = 0, color='black',linewidth=1) +
+  theme_scp() +
+  scale_fill_manual(values = c("#2196F3","red3")) +
+  ggtitle(glue("Number of differentially expressed species",subtitle = "FC>={fcthreshold} & P.val < {qvalthreshold}")) +
+  theme(
+    legend.key.size= unit(0.5, "cm"),
+    legend.title = element_text(face="italic"),
+    axis.title = element_text(face = "bold",size = 8),
+    axis.text.x = element_text(color = "black",angle = 90,hjust = 0.5,vjust = 0.5), 
+    axis.text.y = element_text(color = "black"),
+    plot.title = element_text(hjust = 0.5), 
+    plot.subtitle = element_text(hjust = 0.5,size = 10),
+    aspect.ratio = 0.4#,
+     #text = element_text(family = "sans")
+    )
+
+
+ggsave(filename = glue("../data/BM_reAnalysis2/Analysis/Stool/GDM_GDMControl_noCovar/Species_nDEG_FC2_FDR{qvalthreshold}.pdf"), width = 6,height = 3)
+ggsave(filename = glue("../data/BM_reAnalysis2/Analysis/Stool/GDM_GDMControl_noCovar/Species_nDEG_FC2_FDR{qvalthreshold}.png"), width = 6,height = 3)
+
+print(p)
+```
+
+
+
+
+```{r fig.height=6, fig.width=10}
+MB_InfantMother_GDM_diff_v3 = MB_InfantMother_mobj[4] %>%
+  imap(.f=function(res, tissue){
+    
+    cli::cli_h1(tissue)
+    
+    
+    for(stool_stage in c("T0","T1","T2","T3")){
+      
+      cli::cli_h2(stool_stage)
+      mother_stage = switch (stool_stage,
+        "T0" = c("Colostrum","Transitional"),
+        "T1" = c("Colostrum","Transitional"),
+        "T2" = c("Transitional","Mature"),
+        "T3" = c("Mature")
+      )
+      
+      mobj = clone(res$mobj) 
+      
+      mobj$sample_table$Group = gsub("\\s+","",mobj$sample_table$Group)
+    
+      mobj$sample_table = subset(mobj$sample_table, Group %in% c("GDM","GDMControl"))
+      mobj$sample_table = subset(mobj$sample_table, Stage %in% stool_stage)
+      mobj$sample_table$Stage = droplevels(mobj$sample_table$Stage)
+      
+      mobj$sample_table$Group = factor(mobj$sample_table$Group, levels = c("GDMControl","GDM"))    
+
+      mobj$sample_table$nReads = colSums(mobj$otu_table[,rownames(mobj$sample_table)])
+      mobj$sample_table = subset(mobj$sample_table, nReads >=1000)
+      
+      MB_mpse_objs$Combined$Group = gsub("\\s+","",MB_mpse_objs$Combined$Group)
+      
+      ## keep only samples that have diads
+      mpse = MB_mpse_objs$Combined[, colData(MB_mpse_objs$Combined)$Group %in% c("GDM","GDMControl")]
+      mpse = mpse[, colData(mpse)$Stage %in% c(stool_stage,mother_stage)]
+      mpse$MotherID = mpse$MSPCode
+  
+       cs = colSums(assay(mpse))
+       mpse = mpse[,cs>=1000]
+       mpse = mpse[, colData(mpse)$SampleType %in% c("Stool","Clean")]
+  7
+       mpse_source  = list(
+          Mother = mpse[, colData(mpse)$Source == "Mother"],
+          Infant = mpse[, colData(mpse)$Source == "Infant"]
+          )
+          
+          
+       isDiad = intersect(mpse_source[[1]]$MotherID , mpse_source[[2]]$MotherID)
+       cli::cli_alert_success("We have {.val {length(isDiad)}} diads for group {grp}")
+  
+       ## Get the list of species shared by diads
+       mpse <- mpse[, colData(mpse)$MotherID %in% isDiad]
+       ps <- as.phyloseq(mpse)
+       mobj2 <- phyloseq2meco(ps)$filter_pollution()$tidy_dataset()$filter_taxa()$
+        cal_abund()
+      
+      species_abund <- mobj2$taxa_abund$Species
+      shared_species <- tibble()
+      
+      for (diad in diads) {
+      
+        samples_mother <- mobj2$sample_table %>%
+          filter(MotherID == diad, Source == "Mother") %>%
+          rownames()
+    
+        samples_infant <- mobj2$sample_table %>%
+          filter(MotherID == diad, Source == "Infant" ) %>%
+          rownames()
+    
+        if (length(samples_mother) == 0 || length(samples_infant) == 0) next
+    
+        species_mother <- rownames(species_abund)[rowSums(species_abund[, samples_mother, drop = FALSE] > 0) > 0]
+        species_infant <- rownames(species_abund)[rowSums(species_abund[, samples_infant, drop = FALSE] > 0) > 0]
+    
+        overlap <- intersect(species_mother, species_infant)
+        shared_species <- bind_rows(shared_species, tibble(
+          Diad = diad,
+          SharedSpecies = overlap        
+        ))
+      }
+  
+  
+      mobj$sample_table = subset(mobj$sample_table, MSPCode %in% isDiad)
+  
+      mobj$filter_pollution()$tidy_dataset()$filter_taxa()
+      
+      mobj = mobj$cal_abund()
+  
+      diff_res = list()
+      for(rank in c("Species")){
+        
+        logger::log_info(rank)
+        dout = glue("../data/BM_reAnalysis2/Analysis/GDM_vs_GDMControl/{stool_stage}/{tissue}/{rank}")
+        fs::dir_create(dout)
+        normalizePath(dout)
+      
+        dat = mobj$taxa_abund[[rank]]
+            
+        rownames(dat) = switch(rank,
+                             "Species" = gsub(".*\\|s__", "s__", rownames(dat)),
+                             "Genus" = gsub(".*\\|g__", "g__", rownames(dat)),
+                             "Phylum" = gsub(".*\\|p__", "p__", rownames(dat)))
+        dat = data.matrix(dat)
+        
+        rs = rowSums(dat>0)
+        dat = dat[rs>=5,]
+        
+        prev = 0.01
+        
+        if(tissue == "Stool"){
+          prev = 0.01
+        }
+     
+        zicoseq.diff <- GUniFrac::ZicoSeq(feature.dat = dat,
+                                meta.dat =mobj$sample_table,
+                                feature.dat.type = "proportion",
+                                grp.name = "Group",
+                                #adj.name = c("Age","Gravida","Parity"),
+                                strata = "Stage" ,
+                                prev.filter = prev,
+                                perm.no = 999,
+                                excl.pct = 0.2,
+                                outlier.pct = 0.01
+        )
+        
+        
+        relAbundance = zicoseq.diff$feature.dat
+        abund.df = reshape2::melt(relAbundance)
+        colnames(abund.df) = c(rank,"SampleID","value")
+        
+        abund.df = cbind(abund.df,mobj$sample_table[abund.df$SampleID,c("Group"),drop=FALSE])
+          
+        case ="GDM"
+        control="GDMControl"
+      
+      
+        log2FC = abund.df %>%
+          group_by(!!sym(rank), Group) %>%
+          summarise(mean_value = mean(value,na.rm = TRUE) ) %>%
+          spread(Group, mean_value) %>%
+          mutate(log2FC = log2((!!sym(case)+1e-5)/ (!!sym(control) + 1e-5))) %>%
+          arrange(-log2FC)
+        
+        zicoseq_out = tibble(taxa = names(zicoseq.diff$p.raw),
+                   pvalue = zicoseq.diff$p.raw,
+                   padj = zicoseq.diff$p.adj.fdr[names(zicoseq.diff$p.raw)],
+                   var.explained =  zicoseq.diff$R2[names(zicoseq.diff$p.raw),1]
+        )
+            
+        colnames(zicoseq_out)[1] = rank
+        zicoseq_out= dplyr::full_join(zicoseq_out,log2FC) 
+        
+        zicoseq_out = as.data.frame(zicoseq_out)
+        rownames(zicoseq_out) = zicoseq_out[[rank]]
+        
+        zicoseq_out$padj = zicoseq_out$pvalue
+        
+        volcano = plotthis::VolcanoPlot(zicoseq_out,x = "log2FC",y="padj",nlabel = 10,x_cutoff = 1,y_cutoff = 0.05)
+      
+        ggsave(filename = glue("{dout}/GDM_GDMControl_volcano.pdf"),width = 6,height = 8)
+        ggsave(filename = glue("{dout}/GDM_GDMControl_volcano.png"),width = 6,height = 8)
+        
+        zicoseq_out2 = zicoseq_out
+        zicoseq_out2$Species = gsub("[kpcofgs]__","", zicoseq_out2$Species)
+        tmp = merge(zicoseq_out2, stool_sharing_byStage_GDM[[stool_stage]],by="Species")
+        
+        tmp$log2FC = tmp$log2FC.x * tmp$log2FC.y
+        tmp$Group = ifelse(sign(tmp$log2FC)>0,"Correlated","Anti-correlated")
+        
+        tmp_sig = subset(tmp,padj < 0.1 )
+        tmp_others = subset(tmp, !Species %in% tmp_sig$Species)
+        
+        p = ggplot(tmp, aes(x=log2FC.x,y=log2FC.y,colour=Group)) + 
+            geom_point(size = 4) + 
+            geom_point(size = 4,data = tmp_sig, colour = "#DCB0F2" ) + 
+            geom_point(size = 4,data = tmp_sig, shape=21, colour = "black") + 
+            #geom_abline(slope = 1,intercept = 0) + 
+            geom_hline(yintercept = 0) + 
+            geom_vline(xintercept = 0) + 
+            see::scale_color_bluebrown() + 
+            ggrepel::geom_text_repel(aes(label=Species)) +  
+            xlab("DA change (GDM/GDMControl)") + 
+            ylab("% Sharing change (GDM/GDMControl)")  + 
+            ggtitle(stool_stage) + 
+            theme_scp() +
+            theme(plot.title = element_text(hjust = 0.5)) 
+        
+        ggsave(filename = glue("{dout}/{stool_stage}_GDM_vs_GDMControl_DA_vs_Sharing.pdf"),width = 10,height = 8,plot = p)
+        ggsave(filename = glue("{dout}/{stool_stage}_GDM_vs_GDMControl_DA_vs_Sharing.png"),width = 10,height = 8,plot = p)
+        
+        writeExcelSheet(tmp,outputFilePath = glue("{dout}/{stool_stage}_GDM_vs_GDMControl_DA_vs_Sharing.xlsx"),
+                        sheetName = stool_stage)
+        
+        dat = mobj$taxa_abund[[rank]]
+        
+        rownames(dat) = switch(rank,
+                               "Species" = gsub(".*\\|s__", "s__", rownames(dat)),
+                               "Genus" = gsub(".*\\|g__", "g__", rownames(dat)),
+                               "Phylum" = gsub(".*\\|p__", "p__", rownames(dat)))
+        dat = data.matrix(dat)
+        
+        sobj =buildSobj(counts_matrix = log1p(100 * dat),
+                                   ntop = 50,
+                                   npcs = 20,
+                                   norm_method = NA,
+                                   metadata = mobj$sample_table) 
+
+        sobj2 =  AggregateExpression(sobj, 
+                                      assays = "RNA", 
+                                     return.seurat = T, 
+                                     group.by = c("MSPCode"))
+  
+         sobj2[['RNA']] = as(sobj2[['RNA']],"Assay")
+  
+  
+        pos = match(sobj2$MSPCode, mobj$sample_table$MSPCode)
+        sobj2$Group = mobj$sample_table$Group[pos]
+                              
+  
+        
+        sobj2 = RunDEtest(sobj2, 
+                       group_by = "Group", 
+                       fc.threshold = 1, 
+                       only.pos = FALSE, 
+                       test.use = 'wilcox', 
+                       p.adjust.method = "BH",
+                       group1 = "GDM",
+                       group2 = "GDMControl")
+        
+        
+        de_res =  sobj2@tools$DEtest_custom$AllMarkers_wilcox
+        de_res[[rank]] = gsub("-","_", de_res$gene)
+        
+        # de_res_sig = subset(de_res, abs(avg_log2FC)>=1  & p_val < 0.05)
+        # plotthis::SplitBarPlot(data = de_res_sig, x="avg_log2FC", y="gene")
+        
+        
+        zicoseq_out_sig = subset(zicoseq_out, abs(log2FC) >=1 & padj < 0.1)
+        
+        zicoseq_out_sig$Species = gsub("[kpcofgs]__","", zicoseq_out_sig$Species)
+        
+        plt = plotthis::SplitBarPlot(data = zicoseq_out_sig, x="log2FC", y=rank,aspec)
+        
+        ggsave(filename = glue("{dout}/{stool_stage}_GDM_GDMControl_FCplot.pdf"),width = 10,height = 20, plot=plt)
+        ggsave(filename = glue("{dout}/{stool_stage}_GDM_GDMControl_FCplot.png"),width = 10,height = 20, plot=plt)
+        
+        
+        sigSpecies = subset(zicoseq_out, padj < 0.1 & abs(log2FC) >=1)
+        sigSpecies = dplyr::left_join(sigSpecies,de_res, by = rank)
+        
+        #sigSpecies = subset(sigSpecies, !is.na(avg_log2FC))
+        #sigSpecies = subset(sigSpecies, ( avg_log2FC >= 1 & log2FC >= 1) | (avg_log2FC <= -1 & log2FC <= -1))
+        
+        sigSpecies = sigSpecies %>% arrange( - log2FC * avg_log2FC)
+        
+        if(nrow(sigSpecies)>0){            
+        
+          sig_mat = dat[sigSpecies[[rank]], ,drop=FALSE] %>%
+            as.data.frame() %>%
+            rownames_as_column("Species") %>%
+            pivot_longer(!Species,names_to = "Sample")
+          
+          sig_mat$Stage = mobj$sample_table[sig_mat$Sample,]$Stage
+      
+          sig_mat$Group = mobj$sample_table[sig_mat$Sample,]$Group
+          
+          sig_mat = sig_mat %>%
+              dplyr::group_by(Species,Group) %>%
+              dplyr::mutate(value = datawizard::winsorize(value,threshold=0.1)) %>%
+              dplyr::ungroup()
+          
+          #sig_mat2 = subset(sig_mat, Species %in% de_res_sig$Species)
+          
+          plt = sig_mat |>
+              tidyplot(x = Group, y = value, color = Group) |> 
+              add_mean_dash() |> 
+              add_sem_errorbar() |> 
+              add_data_points_beeswarm() |> 
+              add_test_asterisks(hide_info = TRUE,hide.ns = F) |>  
+              add_boxplot() |> 
+              split_plot(by=Species,ncol = 5,nrow = 5) 
+          
+          plt |>
+          save_plot(filename = glue("{dout}/{stool_stage}_GDM_GDMControl_boxplot.pdf"),width = 10,height = 10,units = "in")
+          
+          plt |>
+          save_plot(filename = glue("{dout}/{stool_stage}_GDM_GDMControl_boxplot.png"),width = 10,height = 10,units = "in")
+        }
+          
+      ## Save DA results
+      writeExcelSheet(data = zicoseq_out,
+                      sheetName = glue("{stool_stage}_GDM_GDMControl"),
+                      outputFilePath = glue("{dout}/{stool_stage}_GDM_DA.xlsx"))
+      
+      
+      cmp_res = list(
+        diff_combined = zicoseq_out, 
+        volcano = volcano, 
+        boxplot = plt,
+        relAbundance = relAbundance,
+        feature.dat = dat,
+        meta.dat =mobj$sample_table,
+        mobj = mobj
+        )
+  
+      diff_res[[stool_stage]] =  cmp_res
+      }
+        
+    } ## Stage
+    
+    return(diff_res)
+  })
+```
+
+
+
+## Run overall differential analysis
+
+```{r}
+MB_InfantMother_GDM_diff_v2 = MB_InfantMother_mobj[3:4] %>%
+  imap(.f=function(res, tissue){
+    
+    cli::cli_h1(tissue)
+    
+    mobj = clone(res$mobj)
+    mobj$sample_table$Stage = droplevels(mobj$sample_table$Stage)
+    mobj$sample_table$Group = gsub("\\s+","",mobj$sample_table$Group)
+    
+    mobj$sample_table = subset(mobj$sample_table, Group %in% c("GDM","GDMControl"))
+    mobj$sample_table$Group = factor(mobj$sample_table$Group, levels = c("GDMControl","GDM"))
+    
+    mobj$filter_pollution()$tidy_dataset()$filter_taxa()
+    
+    mobj = mobj$cal_abund()
+    
+    diff_res = list()
+    
+    for(rank in c("Genus","Species")){
+      
+      logger::log_info(rank)
+         
+     dout = glue("../data/BM_reAnalysis2/Analysis/GDM_vs_GDMControl_overall/{tissue}/{rank}")
+     fs::dir_create(dout)
+     
+     formula ="~Age +  Gravida + Parity"
+     tst_species <- trans_diff$new(dataset = mobj, 
+                                   method = "wilcox",
+                                   group = "Group",
+                                   #p_adjust_method ="none",
+                                   #formula = "Group", 
+                                   taxa_level = rank, 
+                                   transformation = "clr", 
+                                   remove_unknown  = FALSE,
+                                   alpha = 0.2,
+                                   filter_thres = 0.001)
+     
+      tst_species$res_diff = subset(tst_species$res_diff, Significance != "ns")
+      
+      
+      p = tst_species$plot_diff_bar() 
+      
+       
+      dat = mobj$taxa_abund[[rank]]
+            
+      rownames(dat) = switch(rank,
+                           "Species" = gsub(".*\\|s__", "s__", rownames(dat)),
+                           "Genus" = gsub(".*\\|g__", "g__", rownames(dat)),
+                           "Phylum" = gsub(".*\\|p__", "p__", rownames(dat)))
+      dat = data.matrix(dat)
+      
+      rs = rowSums(dat>0)
+      dat = dat[rs>=5,]
+      
+      prev = 0.01
+      
+      if(tissue == "Stool"){
+        prev = 0.01
+      }
+   
+      zicoseq.diff <- GUniFrac::ZicoSeq(feature.dat = dat,
+                              meta.dat =mobj$sample_table,
+                              feature.dat.type = "proportion",
+                              grp.name = "Group",
+                              #adj.name = c("Age","Gravida","Parity"),
+                              strata = "Stage" ,
+                              prev.filter = prev,
+                              perm.no = 999,
+                              excl.pct = 0.2,
+                              outlier.pct = 0.01
+      )
+      
+      
+      relAbundance = zicoseq.diff$feature.dat
+      abund.df = reshape2::melt(relAbundance)
+      colnames(abund.df) = c(rank,"SampleID","value")
+      
+      abund.df = cbind(abund.df,mobj$sample_table[abund.df$SampleID,c("Group"),drop=FALSE])
+        
+      case ="GDM"
+      control="GDMControl"
+    
+    
+      log2FC = abund.df %>%
+        group_by(!!sym(rank), Group) %>%
+        summarise(mean_value = mean(value,na.rm = TRUE) ) %>%
+        spread(Group, mean_value) %>%
+        mutate(log2FC = log2((!!sym(case)+1e-5)/ (!!sym(control) + 1e-5))) %>%
+        arrange(-log2FC)
+      
+      zicoseq_out = tibble(taxa = names(zicoseq.diff$p.raw),
+                 pvalue = zicoseq.diff$p.raw,
+                 padj = zicoseq.diff$p.adj.fdr[names(zicoseq.diff$p.raw)],
+                 var.explained =  zicoseq.diff$R2[names(zicoseq.diff$p.raw),1]
+      )
+          
+      colnames(zicoseq_out)[1] = rank
+      zicoseq_out= dplyr::full_join(zicoseq_out,log2FC) 
+      
+      zicoseq_out = as.data.frame(zicoseq_out)
+      rownames(zicoseq_out) = zicoseq_out[[rank]]
+      
+      zicoseq_out$padj = zicoseq_out$pvalue
+      
+      volcano = plotthis::VolcanoPlot(zicoseq_out,x = "log2FC",y="padj",nlabel = 20,x_cutoff = 1,y_cutoff = 0.05)
+      
+      ggsave(filename = glue("{dout}/GDM_GDMControl_volcano.pdf"),width = 6,height = 8)
+      ggsave(filename = glue("{dout}/GDM_GDMControl_volcano.png"),width = 6,height = 8)
+          
+      
+      sobj =buildSobj(counts_matrix = log1p(100 * dat),
+                                   ntop = 50,
+                                   npcs = 20,
+                                   norm_method = NA,
+                                   metadata = mobj$sample_table) 
+      
+      sobj = RunDEtest(sobj, 
+                     group_by = "Group", 
+                     fc.threshold = 1, 
+                     only.pos = FALSE, 
+                     test.use = 'wilcox', 
+                     p.adjust.method = "BH",
+                     group1 = "GDM",
+                     group2 = "GDMControl")
+      
+      
+      de_res =  sobj@tools$DEtest_custom$AllMarkers_wilcox
+      de_res[[rank]] = gsub("-","_", de_res$gene)
+      
+      # de_res_sig = subset(de_res, abs(avg_log2FC)>=1  & p_val < 0.05)
+      # plotthis::SplitBarPlot(data = de_res_sig, x="avg_log2FC", y="gene")
+      
+      zicoseq_out_sig = subset(zicoseq_out, abs(log2FC) >=1 & padj < 0.05)
+      plt = plotthis::SplitBarPlot(data = zicoseq_out_sig, x="log2FC", y=rank)
+      
+      ggsave(filename = glue("{dout}/GDM_GDMControl_FCplot.pdf"),width = 10,height = 15, plot=plt)
+      ggsave(filename = glue("{dout}/GDM_GDMControl_FCplot.png"),width = 10,height = 15, plot=plt)
+      
+      
+      
+      
+      sigSpecies = subset(zicoseq_out, padj < 0.05 & abs(log2FC) >=1)
+      sigSpecies = dplyr::left_join(sigSpecies,de_res, by = rank)
+      
+      sigSpecies = subset(sigSpecies, !is.na(avg_log2FC))
+      sigSpecies = subset(sigSpecies, ( avg_log2FC >= 1 & log2FC >= 1) | (avg_log2FC <= -1 & log2FC <= -1))
+      
+      sigSpecies = sigSpecies %>% arrange( - log2FC * avg_log2FC)
+      
+      
+      if(nrow(sigSpecies)>0){            
+        
+        
+        # mobj2 = clone(mobj)
+        # 
+        # mobj2$tax_table = subset(mobj2$tax_table, Species %in% sigSpecies$Species)
+        # mobj2$tidy_dataset()
+        
+        
+#         t1 <- trans_abund$new(dataset = mobj2, taxrank = "Species", ntaxa = )
+# t1$plot_box(group = "Group", xtext_angle = 30)
+        
+        
+        sig_mat = dat[sigSpecies[[rank]], ,drop=FALSE] %>%
+          as.data.frame() %>%
+          rownames_as_column("Species") %>%
+          pivot_longer(!Species,names_to = "Sample")
+        
+        sig_mat$Stage = mobj$sample_table[sig_mat$Sample,]$Stage
+    
+        sig_mat$Group = mobj$sample_table[sig_mat$Sample,]$Group
+        
+        sig_mat = sig_mat %>%
+            dplyr::group_by(Species,Group) %>%
+            dplyr::mutate(value = datawizard::winsorize(value,threshold=0.1)) %>%
+            dplyr::ungroup()
+        
+        #sig_mat2 = subset(sig_mat, Species %in% de_res_sig$Species)
+        
+        plt = sig_mat |>
+            tidyplot(x = Group, y = value, color = Group) |> 
+            add_mean_dash() |> 
+            add_sem_errorbar() |> 
+            add_data_points_beeswarm() |> 
+            add_test_asterisks(hide_info = TRUE,hide.ns = F) |>  
+            add_boxplot() |> 
+            split_plot(by=Species,ncol = 5,nrow = 5) 
+        
+        plt |>
+        save_plot(filename = glue("{dout}/{stage}_GDM_GDMControl_boxplot.pdf"),width = 10,height = 10,units = "in")
+        
+        plt |>
+        save_plot(filename = glue("{dout}/{stage}_GDM_GDMControl_boxplot.png"),width = 10,height = 10,units = "in")
+      }
+          
+      ## Save DA results
+      writeExcelSheet(data = zicoseq_out,
+                      sheetName = glue("{stage}_GDM_GDMControl"),
+                      outputFilePath = glue("{dout}/{stage}_GDM_DA.xlsx"))
+      
+      
+      cmp_res = list(
+        diff_combined = zicoseq_out, 
+        volcano = volcano, 
+        boxplot = plt,
+        relAbundance = relAbundance,
+        feature.dat = dat,
+        meta.dat =mobj$sample_table,
+        mobj = mobj
+        )
+  
+      diff_res[[rank]] =  cmp_res
+    }
+    
+    diff_res
+  
+  })
+```
+
+## Generate combined PCoa for GDMControl vs GDM 
+
+```{r}
+
+ MB_InfantMother_mobj[3:4] %>%
+  imap(.f=function(res, tissue){
+    
+    cli::cli_h1(tissue)
+    
+    mobj = clone(res$mobj)
+    mobj$sample_table$Stage = droplevels(mobj$sample_table$Stage)
+    mobj$sample_table$Group = gsub("\\s+","",mobj$sample_table$Group)
+    
+    mobj$sample_table = subset(mobj$sample_table, Group %in% c("GDM","GDMControl"))
+    mobj$sample_table$Group = factor(mobj$sample_table$Group, levels = c("GDMControl","GDM"))
+    
+    mobj$filter_pollution()$tidy_dataset()$filter_taxa()
+    
+    mobj = mobj$cal_abund()
+    
+    tmp = trans_norm$new(dataset = mobj)
+    # rarefaction
+    mt_rarefied <- tmp$norm(method = "rarefy", sample.size = 4000)
+    mt_rarefied$cal_betadiv(unifrac = TRUE,method = "bray")
+    
+    for(measure in names(mt_rarefied$beta_diversity)){
+         t2 <- trans_beta$new(dataset = mt_rarefied, group = "Group", measure = measure)
+         
+         t2$cal_ordination(method = "PCoA")
+         t2$cal_anosim(permutations=9999)
+         t2$cal_betadisper()
+         # plot the PCoA result with confidence ellipse
+         p1= t2$plot_ordination(plot_color = "Group", plot_shape = "Group", plot_type = c("point", "ellipse")) +
+          scale_color_manual(values = grpColors) +
+          scale_fill_manual(values = grpColors) +
+          theme_scp() +
+          ggtitle(label = tissue,
+                  subtitle =  glue("pvalue ={t2$res_anosim$p.value}, R2={round(t2$res_anosim$statistic.R,2)}, sig={t2$res_anosim$Significance}"))
+         
+         ggsave(filename = glue("../data/BM_reAnalysis2/Analysis/{tissue}/GDM_GDMControl/PCoA_{measure}_GDM_vs_GDMControl.pdf"),
+                width = 5,
+                height = 4,
+                plot = p1)
+         
+         ggsave(filename = glue("../data/BM_reAnalysis2/Analysis/{tissue}/GDM_GDMControl/PCoA_{measure}_GDM_vs_GDMControl.png"),
+                width = 5,
+                height = 4,
+                plot = p1)
+       
+    }
+    
+    return(p1)
+  })
+```
+## Additional comments from Parul
+
+```{r}
+grpColors = c("GDM"="#8C510A",
+              "GDMControl"="#BD0026",
+              "Preterm"="#A66999", 
+              "Term"="#00B8AA")
+
+
+stageCols=c("Colostrum"= "#FAD510", "Transitional"= "#CB2314", "Mature" = "#273046",
+            "T0"= "#CD534CFF","T1"="#868686FF","T2"="#7AA6DCFF", "T3"="#8C57A2FF",
+            "None" = "#023047")
+```
+
+
+### Were Bifidobacterium & Streptococcus close in preterm infants?
+
+
+
+```{r fig.height=5, fig.width=8}
+require(tidyplots)
+tissue="Stool"
+
+Bifidobacterium_pos = grep("g__Bifidobacterium",rownames(MB_InfantMother_mobj[[tissue]]$mobj$taxa_abund$Genus))
+Streptococcus_pos = grep("g__Streptococcus",rownames(MB_InfantMother_mobj[[tissue]]$mobj$taxa_abund$Genus))
+
+bs_abund_mat = MB_InfantMother_mobj[[tissue]]$mobj$taxa_abund$Genus[c(Bifidobacterium_pos,Streptococcus_pos), ]
+
+rownames(bs_abund_mat) =  gsub(".+\\|","",rownames(bs_abund_mat))
+
+bs_abund_df = bs_abund_mat |>
+  rownames_to_column(var = "Genus") |>
+  as.data.frame() |>
+  pivot_longer(!Genus, names_to = "SampleID", values_to = "Abundance") |>
+  left_join(MB_InfantMother_mobj[[tissue]]$mobj$sample_table |> rownames_to_column(var = "SampleID"), by = "SampleID") |>
+  dplyr::filter(Group %in% c("Preterm","Term")) 
+
+
+
+bs_abund_df$Group = factor(bs_abund_df$Group, 
+                           levels = c("Term","Preterm"))
+
+
+bs_abund_df |> tidyplot(x=Genus, y=Abundance, color= Group) |> 
+  add_boxplot() |> 
+  add_test_pvalue(p.adjust.method = "none",
+                  method = "wilcox_test",hide_info = T) |> 
+  tidyplots::adjust_x_axis(rotate_labels = T) 
+
+
+trans <- scales::sqrt_trans()
+
+
+
+bs_abund_df |> 
+  dplyr::mutate(Abundance = trans$transform(Abundance)) |>
+  tidyplot(x=Stage, y=Abundance, color= Group) |> 
+  add_boxplot() |> 
+  add_test_pvalue(p.adjust.method = "none",
+                  method = "wilcox_test",
+                  label = "{format_p_value(p.adj, 0.01)}",
+                  hide_info = T) |>
+  tidyplots::split_plot(by=Genus) |>
+  tidyplots::save_plot("../data/BM_reAnalysis2/Analysis/Stool/Bifidobacterium_Streptococcus_adandanceByStage.pdf",
+                       width = 8,height = 4,units = "in")
+  
+  
+bs_abund_df |> 
+  dplyr::mutate(Abundance = trans$transform(Abundance)) |>
+  tidyplot(x=Group, y=Abundance, color= Group) |> 
+  add_boxplot() |> 
+  add_test_pvalue(p.adjust.method = "none",
+                  method = "wilcox_test",
+                  label = "{format_p_value(p.adj, 0.01)}",
+                  hide_info = T) |>
+  adjust_size(width = 25, height = 50) |> 
+  tidyplots::split_plot(by=Genus) |>
+  tidyplots::save_plot("../data/BM_reAnalysis2/Analysis/Stool/Bifidobacterium_Streptococcus_adandanceByGroup.pdf",
+                       width = 8,height = 4,units = "in")
+
+
+```
+
+
+```{r}
+bs_wide <- bs_abund_df |>
+  pivot_wider(names_from = Genus, values_from = Abundance)
+
+
+## Add correlation test p-values for each stage
+
+p_vals_byStage <- bs_wide |>
+  dplyr::group_by(Stage, Group) |>
+  dplyr::summarise(
+    cor_test = list(cor.test(`g__Bifidobacterium_388775`, `g__Streptococcus`, method = "spearman")),
+    .groups = "drop"
+  ) |>
+  dplyr::mutate(
+    p_value = map_dbl(cor_test, ~ .x$p.value),
+    estimate = map_dbl(cor_test, ~ .x$estimate)
+  ) |>
+  dplyr::select(Stage, Group, p_value, estimate)
+
+
+## Plot correlation by stage between Bifidobacterium and Streptococcus
+p <- ggplot(bs_wide, aes(x = `g__Bifidobacterium_388775`, 
+                    y = `g__Streptococcus`, 
+                    color = Group)) +
+    geom_point(size = 2.5) +
+    geom_smooth(method = "lm", se = TRUE) +
+    facet_wrap(~ Stage,scales = "free") +
+    SCP::theme_scp() +
+    scale_fill_manual(values = grpColors)  + scale_color_manual(values = grpColors) +
+    labs(title = paste0("Correlation between Bifidobacterium and ",
+                        "Streptococcus in Infant Stool"),
+         x = "Bifidobacterium Abundance",
+         y = "Streptococcus Abundance") +
+    theme(plot.title = element_text(hjust = 0.5)) + scale_fill_manual(values = grpColors) 
+
+p
+```
+
+## Plot the profile of the top-shated spacies between term and pre-term 
+
+```{r fig.height=12, fig.width=8}
+top20_shared_species = readr::read_csv("../data/BM_16S_v3/SpeciesSharing/Term_topSharedSpecies_extracted.csv")
+
+tissue = "Stool"
+
+species_abund_mat = MB_InfantMother_mobj[[tissue]]$mobj$taxa_abund$Species
+
+rownames(species_abund_mat) = gsub(".*\\|s__", "s__", rownames(species_abund_mat))
+rownames(species_abund_mat) = gsub("[kpcofgs]__","",rownames(species_abund_mat))
+
+species_abund_mat = species_abund_mat[top20_shared_species$Species,]
+
+species_abund_df = species_abund_mat |>
+  rownames_to_column(var = "Species") |>
+  as.data.frame() |>
+  pivot_longer(!Species, names_to = "SampleID", values_to = "Abundance") |>
+  dplyr::mutate(Abundance = trans$transform(Abundance)) |>
+  left_join(MB_InfantMother_mobj[[tissue]]$mobj$sample_table |> 
+              rownames_to_column(var = "SampleID"), 
+            by = "SampleID") |>
+  dplyr::filter(Group %in% c("Preterm","Term"))
+```
+
+
+```{r fig.height=4, fig.width=12}
+suppressPackageStartupMessages(require(rstatix))
+
+stt = species_abund_df %>%
+          dplyr::group_by(Species, Stage) %>%
+          wilcox_test(Abundance ~ Group) %>%
+          adjust_pvalue() %>%
+          add_significance("p") %>%
+          add_xy_position(step.increase = 0.1) 
+
+stt_sig = subset(stt, p.signif != "ns")
+
+species_abund_df_sig = subset(species_abund_df, Species %in% stt_sig$Species)
+
+p = plotthis::BoxPlot(species_abund_df_sig, 
+                  x="Stage",
+                  y="Abundance", 
+                  group_by = "Group", 
+                  split_by =  "Species",
+                  stack = T,
+                  hide_ns = TRUE,
+                  comparisons = T,
+                  palcolor = grpColors
+                  )
+
+ggsave(filename = "../data/BM_reAnalysis2/Analysis/Stool/TopShared_sigDiff_ByStage.pdf",width = 12,height = 4,plot = p)
+
+p
+```
+
+
+```{r fig.height=12, fig.width=8}
+plotthis::BoxPlot(species_abund_df, 
+                  x="Stage",
+                  y="Abundance", 
+                  group_by = "Group", 
+                  facet_by = "Species",
+                  stack = T,
+                  facet_scales = "free_y",
+                  hide_ns = TRUE,comparisons = T,
+                  palcolor = grpColors
+                  )
+```
+
+
+```{r fig.height=12, fig.width=8}
+
+plotthis::BoxPlot(species_abund_df, 
+                  x="Stage",
+                  y="Abundance", 
+                  group_by = "Group", 
+                  facet_by = "Species",
+                  stack = T,
+                  facet_scales = "free_y",
+                  palcolor = grpColors
+                  )
+```
+
+
+
+
+```{r}
+results_shared_species <- list()
+
+sharingByDiad = list()
+
+for (grp in c("Term", "Preterm","GDM","GDMControl")) {
+  
+  cli::cli_h1(glue("Group: {grp}"))
+  
+  mpse <- MB_mpse_objs$Combined[, colData(MB_mpse_objs$Combined)$Group == grp]
+  mpse$MotherID <- mpse$MSPCode
+
+  # Filter for sufficient read depth and relevant sample types
+  mpse <- mpse[, colSums(assay(mpse)) >= 500]
+  mpse <- mpse[, colData(mpse)$SampleType %in% c("Stool", "Clean")]
+
+  
+  # mothers <- mpse[, colData(mpse)$Source == "Mother" & colData(mpse)$Stage %in% c("Colostrum","Transitional")]
+  # infants <- mpse[, colData(mpse)$Source == "Infant" & colData(mpse)$Stage %in% c("T0", "T1")]
+  
+  mothers <- mpse[, colData(mpse)$Source == "Mother"]
+  infants <- mpse[, colData(mpse)$Source == "Infant"]
+  
+  
+  diads <- intersect(mothers$MotherID, infants$MotherID)
+  cli::cli_alert_info("Found {.val {length(diads)}} diads")
+
+  # Subset to only matched diads
+  mpse <- mpse[, colData(mpse)$MotherID %in% diads]
+  ps <- as.phyloseq(mpse)
+  mobj <- phyloseq2meco(ps)$filter_pollution()$tidy_dataset()$filter_taxa()$
+    cal_abund()
+
+  # Use Species level abundance
+  species_abund <- mobj$taxa_abund$Species
+  shared_species <- tibble()
+  
+  for (diad in diads) {
+    
+    samples_mother <- mobj$sample_table %>%
+      #filter(MotherID == diad, Source == "Mother" & Stage %in% c("Colostrum","Transitional")) %>%
+      filter(MotherID == diad, Source == "Mother") %>%
+      rownames()
+
+    samples_infant <- mobj$sample_table %>%
+      #filter(MotherID == diad, Source == "Infant" & Stage %in% c("T0", "T1")) %>%
+      filter(MotherID == diad, Source == "Infant") %>%
+      rownames()
+
+    if (length(samples_mother) == 0 || length(samples_infant) == 0) next
+
+    species_mother <- rownames(species_abund)[rowSums(species_abund[, samples_mother, drop = FALSE] > 0) > 0]
+    species_infant <- rownames(species_abund)[rowSums(species_abund[, samples_infant, drop = FALSE] > 0) > 0]
+
+    overlap <- intersect(species_mother, species_infant)
+    shared_species <- bind_rows(shared_species, tibble(
+      Diad = diad,
+      SharedSpecies = overlap
+    ))
+  }
+
+  # Summarize across all diads
+  top_species <- shared_species %>%
+    dplyr::group_by(SharedSpecies) %>%
+    tally() %>%
+    dplyr::ungroup() %>%
+    mutate(pct_shared = 100 * n/ length(diads)) %>%
+    mutate(nDiads = length(diads)) %>%
+    dplyr::arrange(desc(pct_shared))
+
+  top_species$Species = gsub(".*\\|s__", "s__", top_species$SharedSpecies)
+  
+  top_species$Species = gsub("[kpcofgs]__","",top_species$Species)
+  
+  results_shared_species[[grp]] <- top_species
+  cli::cli_alert_success("Found {.val {nrow(top_species)}} species shared in >=3 diads")
+}
+```
+
+
+```{r fig.height=8, fig.width=8}
+results_shared_species$Term$Species = factor(results_shared_species$Term$Species,levels = rev(results_shared_species$Term$Species))
+results_shared_species$Preterm$Species = factor(results_shared_species$Preterm$Species,levels = rev(results_shared_species$Preterm$Species))
+
+
+p = plotthis::BarPlot(subset(results_shared_species$Term, pct_shared>=50),x = "Species",y="pct_shared",flip = T,palcolor = "#F2C811",
+                      legend.position = "none",aspect.ratio = 1.8)
+
+#ggsave(filename =  glue("{pltdout}/Term_topSharedSpecies.pdf"),width = 8,height = 7,plot = p)
+p
+```
+
+```{r fig.height=6, fig.width=6}
+suppressPackageStartupMessages(require(ggrepel))
+
+Term_sharing_pct = results_shared_species$Term
+colnames(Term_sharing_pct)[2:4] =  glue("{colnames(Term_sharing_pct)[2:4]}_term")
+
+Preterm_sharing_pct = results_shared_species$Preterm
+colnames(Preterm_sharing_pct)[2:4] =  glue("{colnames(Preterm_sharing_pct)[2:4]}_preterm")
+
+
+Term_preterm_sharing_pct = Term_sharing_pct |>
+  dplyr::full_join(Preterm_sharing_pct) |>
+  dplyr::filter(n_term >= 3 | n_preterm >= 3) |>
+  dplyr::mutate(pct_shared_term = ifelse(is.na(pct_shared_term),0,pct_shared_term),
+                pct_shared_preterm = ifelse(is.na(pct_shared_preterm),0,pct_shared_preterm)
+                )
+
+
+topSharedTerm = subset(results_shared_species$Term, pct_shared>=50) |>
+  pull(Species)
+
+
+Term_preterm_sharing_pct_topshared =Term_preterm_sharing_pct |>
+  dplyr::filter(Species %in% topSharedTerm)
+
+
+plt_pct_sharing = ggplot(Term_preterm_sharing_pct, aes(x=pct_shared_term, 
+                                     y=pct_shared_preterm, 
+                                     label=Species)) +
+  geom_point(color="grey80",size=2) +
+  geom_point(data = Term_preterm_sharing_pct_topshared, color="red3",size=2) +
+  SCP::theme_scp() +
+  geom_abline(intercept = 0,slope = 1) +
+  geom_label_repel(data = Term_preterm_sharing_pct_topshared, size=3,force_pull = 0) +
+  xlab("Term (% Sharing)") +
+  ylab("Preterm (% Sharing)") 
+
+# ggsave(plot = plt_pct_sharing, filename = "../data/BM_16S_v3/Sharing/CombinedSharing_Term_vs_Preterm_ScatterPlot.pdf",width = 6,height = 6)
+# ggsave(plot = plt_pct_sharing, filename = "../data/BM_16S_v3/Sharing/CombinedSharing_Term_vs_Preterm_ScatterPlot.png",width = 6,height = 6)
+
+plt_pct_sharing
+```
+
+## Sharing compared to GDM
+
+```{r fig.height=6, fig.width=6}
+suppressPackageStartupMessages(require(ggrepel))
+
+Term_sharing_pct = results_shared_species$Term
+colnames(Term_sharing_pct)[2:4] =  glue("{colnames(Term_sharing_pct)[2:4]}_term")
+
+Preterm_sharing_pct = results_shared_species$GDM
+colnames(Preterm_sharing_pct)[2:4] =  glue("{colnames(Preterm_sharing_pct)[2:4]}_preterm")
+
+
+Term_preterm_sharing_pct = Term_sharing_pct |>
+  dplyr::full_join(Preterm_sharing_pct) |>
+  dplyr::filter(n_term >= 3 | n_preterm >= 3) |>
+  dplyr::mutate(pct_shared_term = ifelse(is.na(pct_shared_term),0,pct_shared_term),
+                pct_shared_preterm = ifelse(is.na(pct_shared_preterm),0,pct_shared_preterm)
+                )
+
+
+# topSharedTerm = subset(results_shared_species$Term, pct_shared>=50) |>
+#   pull(Species)
+
+
+Term_preterm_sharing_pct_topshared =Term_preterm_sharing_pct |>
+  dplyr::filter(Species %in% topSharedTerm)
+
+
+plt_pct_sharing = ggplot(Term_preterm_sharing_pct, aes(x=pct_shared_term, 
+                                     y=pct_shared_preterm, 
+                                     label=Species)) +
+  geom_point(color="grey80",size=2) +
+  geom_point(data = Term_preterm_sharing_pct_topshared, color="red3",size=2) +
+  SCP::theme_scp() +
+  geom_abline(intercept = 0,slope = 1) +
+  geom_label_repel(data = Term_preterm_sharing_pct_topshared, size=3,force_pull = 0,force = 2) +
+  xlab("Control (% Sharing)") +
+  ylab("GDM (% Sharing)") 
+
+ggsave(plot = plt_pct_sharing, filename = "../data/BM_16S_v3/Sharing/CombinedSharing_Term_vs_GDM_ScatterPlot.pdf",width = 6,height = 6)
+ggsave(plot = plt_pct_sharing, filename = "../data/BM_16S_v3/Sharing/CombinedSharing_Term_vs_GDM_ScatterPlot.png",width = 6,height = 6)
+
+plt_pct_sharing
+```
+
+```{r fig.height=6, fig.width=6}
+suppressPackageStartupMessages(require(ggrepel))
+
+Term_sharing_pct = results_shared_species$GDMControl
+colnames(Term_sharing_pct)[2:4] =  glue("{colnames(Term_sharing_pct)[2:4]}_term")
+
+Preterm_sharing_pct = results_shared_species$GDM
+colnames(Preterm_sharing_pct)[2:4] =  glue("{colnames(Preterm_sharing_pct)[2:4]}_preterm")
+
+
+Term_preterm_sharing_pct = Term_sharing_pct |>
+  dplyr::full_join(Preterm_sharing_pct) |>
+  dplyr::filter(n_term >= 3 | n_preterm >= 3) |>
+  dplyr::mutate(pct_shared_term = ifelse(is.na(pct_shared_term),0,pct_shared_term),
+                pct_shared_preterm = ifelse(is.na(pct_shared_preterm),0,pct_shared_preterm)
+                )
+
+
+# topSharedTerm = subset(results_shared_species$Term, pct_shared>=50) |>
+#   pull(Species)
+
+
+Term_preterm_sharing_pct_topshared =Term_preterm_sharing_pct |>
+  dplyr::filter(Species %in% topSharedTerm)
+
+
+plt_pct_sharing = ggplot(Term_preterm_sharing_pct, aes(x=pct_shared_term, 
+                                     y=pct_shared_preterm, 
+                                     label=Species)) +
+  geom_point(color="grey80",size=2) +
+  geom_point(data = Term_preterm_sharing_pct_topshared, color="red3",size=2) +
+  SCP::theme_scp() +
+  geom_abline(intercept = 0,slope = 1) +
+  geom_label_repel(data = Term_preterm_sharing_pct_topshared, size=3,force_pull = 0) +
+  xlab("GDM Control (% Sharing)") +
+  ylab("GDM (% Sharing)") 
+
+ggsave(plot = plt_pct_sharing, filename = "../data/BM_16S_v3/Sharing/CombinedSharing_GDMControl_vs_GDM_ScatterPlot.pdf",width = 6,height = 6)
+ggsave(plot = plt_pct_sharing, filename = "../data/BM_16S_v3/Sharing/CombinedSharing_GDMControl_vs_GDM_ScatterPlot.png",width = 6,height = 6)
+
+plt_pct_sharing
+```
+
+## Calculate the sharing at T0
+
+```{r}
+results_shared_species_T0 <- list()
+
+sharingByDiad = list()
+
+for (grp in c("Term", "Preterm","GDM","GDMControl")) {
+  
+  cli::cli_h1(glue("Group: {grp}"))
+  
+  mpse <- MB_mpse_objs$Combined[, colData(MB_mpse_objs$Combined)$Group == grp]
+  mpse$MotherID <- mpse$MSPCode
+
+  # Filter for sufficient read depth and relevant sample types
+  mpse <- mpse[, colSums(assay(mpse)) >= 0]
+  mpse <- mpse[, colData(mpse)$SampleType %in% c("Stool", "Clean")]
+
+  
+  mothers <- mpse[, colData(mpse)$Source == "Mother" & colData(mpse)$Stage %in% c("Colostrum","Transitional")]
+  infants <- mpse[, colData(mpse)$Source == "Infant" & colData(mpse)$Stage %in% c("T0","T1")]
+  
+  
+  diads <- intersect(mothers$MotherID, infants$MotherID)
+  cli::cli_alert_info("Found {.val {length(diads)}} diads")
+
+  # Subset to only matched diads
+  mpse <- mpse[, colData(mpse)$MotherID %in% diads & colData(mpse)$Stage %in% c("T0","T1","Colostrum","Transitional")]
+  ps <- as.phyloseq(mpse)
+  mobj <- phyloseq2meco(ps)$filter_pollution()$tidy_dataset()$filter_taxa()$
+    cal_abund()
+
+  # Use Species level abundance
+  species_abund <- mobj$taxa_abund$Species
+  shared_species <- tibble()
+  
+  for (diad in diads) {
+    
+    samples_mother <- mobj$sample_table %>%
+      filter(MotherID == diad, Source == "Mother" & Stage %in% c("Colostrum","Transitional")) %>%
+      rownames()
+
+    samples_infant <- mobj$sample_table %>%
+      filter(MotherID == diad, Source == "Infant" & Stage %in% c("T0","T1")) %>%
+      rownames()
+
+    if (length(samples_mother) == 0 || length(samples_infant) == 0) next
+
+    species_mother <- rownames(species_abund)[rowSums(species_abund[, samples_mother, drop = FALSE] > 0) > 0]
+    species_infant <- rownames(species_abund)[rowSums(species_abund[, samples_infant, drop = FALSE] > 0) > 0]
+
+    overlap <- intersect(species_mother, species_infant)
+    shared_species <- bind_rows(shared_species, tibble(
+      Diad = diad,
+      SharedSpecies = overlap
+    ))
+  }
+
+  # Summarize across all diads
+  top_species <- shared_species %>%
+    dplyr::group_by(SharedSpecies) %>%
+    tally() %>%
+    dplyr::ungroup() %>%
+    mutate(pct_shared = 100 * n/ length(diads)) %>%
+    mutate(nDiads = length(diads)) %>%
+    dplyr::arrange(desc(pct_shared))
+
+  top_species$Species = gsub(".*\\|s__", "s__", top_species$SharedSpecies)
+  
+  top_species$Species = gsub("[kpcofgs]__","",top_species$Species)
+  
+  results_shared_species_T0[[grp]] <- top_species
+  cli::cli_alert_success("Found {.val {nrow(top_species)}} species shared in >=3 diads")
+}
+```
+
+```{r fig.height=6, fig.width=6}
+suppressPackageStartupMessages(require(ggrepel))
+
+Term_sharing_pct_T0 = results_shared_species_T0$Term
+colnames(Term_sharing_pct_T0)[2:4] =  glue("{colnames(Term_sharing_pct_T0)[2:4]}_term")
+
+PreTerm_sharing_pct_T0 = results_shared_species_T0$Preterm
+colnames(PreTerm_sharing_pct_T0)[2:4] =  glue("{colnames(PreTerm_sharing_pct_T0)[2:4]}_preterm")
+
+
+Term_preTerm_sharing_pct_T0_T0 = Term_sharing_pct_T0 |>
+  dplyr::full_join(PreTerm_sharing_pct_T0) |>
+  dplyr::filter(n_term >= 3 | n_preterm >= 3) |>
+  dplyr::mutate(pct_shared_term = ifelse(is.na(pct_shared_term),0,pct_shared_term),
+                pct_shared_preterm = ifelse(is.na(pct_shared_preterm),0,pct_shared_preterm)
+                )
+
+
+Term_preTerm_sharing_pct_T0_T0_topshared_T0 =Term_preTerm_sharing_pct_T0_T0 |>
+  dplyr::filter(Species %in% topSharedTerm)
+
+
+plt_pct_sharing_T0 = ggplot(Term_preTerm_sharing_pct_T0_T0, aes(x=pct_shared_term, 
+                                     y=pct_shared_preterm, 
+                                     label=Species)) +
+  geom_point(color="grey80",size=2) +
+  geom_point(data = Term_preTerm_sharing_pct_T0_T0_topshared_T0, color="red3",size=2) +
+  SCP::theme_scp() +
+  geom_abline(intercept = 0,slope = 1) +
+  geom_label_repel(data = Term_preTerm_sharing_pct_T0_T0_topshared_T0, size=3,force_pull = 0) +
+  xlab("Term (% Sharing)") +
+  ylab("Preterm (% Sharing)") 
+
+# ggsave(plot = plt_pct_sharing_T0, filename = "../data/BM_16S_v3/Sharing/T0_CombinedSharing_Term_vs_Preterm_ScatterPlot.pdf",width = 6,height = 6)
+# ggsave(plot = plt_pct_sharing_T0, filename = "../data/BM_16S_v3/Sharing/T0_CombinedSharing_Term_vs_Preterm_ScatterPlot.png",width = 6,height = 6)
+
+plt_pct_sharing_T0
+```
+
+
+
+## Get the dynamic abundance of some specific species
+
+```{r}
+Streptococcus_species = Term_preterm_sharing_pct |>
+  dplyr::filter(n_term >= 3 | n_preterm >= 3) |>
+  dplyr::filter(grepl("Streptococcus",Species)) |>
+  dplyr::arrange(-pct_shared_term) |>
+  dplyr::pull(Species) |>
+  as.character()
+
+Bacteroides_species = Term_preterm_sharing_pct |>
+  dplyr::filter(n_term >= 3 | n_preterm >= 3) |>
+  dplyr::filter(grepl("Bacteroides",Species)) |>
+  dplyr::arrange(-pct_shared_term) |>
+  dplyr::pull(Species) |>
+  as.character()
+
+
+selected_species = c("Bifidobacterium longum",
+                     "un_Escherichia",
+                     Streptococcus_species,
+                     Bacteroides_species,
+                     "un_Klebsiella_724518",
+                     "un_Enterobacter_B_683299",
+                     "Enterobacter_B_683926 cloacae_683923",
+                     "Enterobacter_B_683299 quasiroggenkampii"
+                     )
+
+length(selected_species)
+selected_species
+```
+
+
+```{r fig.height=12, fig.width=8}
+
+tissue = "Stool"
+
+species_abund_mat = MB_InfantMother_mobj[[tissue]]$mobj$taxa_abund$Species
+
+rownames(species_abund_mat) = gsub(".*\\|s__", "s__", rownames(species_abund_mat))
+rownames(species_abund_mat) = gsub("[kpcofgs]__","",rownames(species_abund_mat))
+
+species_abund_mat = species_abund_mat[selected_species,]
+
+species_abund_df = species_abund_mat |>
+  rownames_to_column(var = "Species") |>
+  as.data.frame() |>
+  pivot_longer(!Species, names_to = "SampleID", values_to = "Abundance") |>
+  dplyr::mutate(Abundance = trans$transform(Abundance)) |>
+  left_join(MB_InfantMother_mobj[[tissue]]$mobj$sample_table |> 
+              rownames_to_column(var = "SampleID"), 
+            by = "SampleID") |>
+  dplyr::filter(Group %in% c("Preterm","Term"))
+
+
+```
+
+```{r fig.height=10, fig.width=18}
+plts = plotthis::BoxPlot(species_abund_df, 
+                  x="Stage",
+                  y="Abundance", 
+                  group_by = "Group", 
+                  split_by =  "Species",
+                  stack = T,
+                  hide_ns = TRUE,
+                  comparisons = T,
+                  palcolor = grpColors,
+                  combine = FALSE,
+                  add_point = TRUE,pt_size = 1,pt_color = "black"
+                  )
+
+selected_species_plt = patchwork::wrap_plots(plts,guides = "collect")
+
+ggsave(plot = selected_species_plt, filename = "../data/BM_reAnalysis2/Analysis/Stool/Stool_Selected_species_dynamics.pdf",width = 18,height = 10)
+ggsave(plot = selected_species_plt, filename = "../data/BM_reAnalysis2/Analysis/Stool/Stool_Selected_species_dynamics.png",width = 18,height = 10)
+
+selected_species_plt
+```
